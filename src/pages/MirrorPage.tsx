@@ -1,997 +1,501 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import {
-  Circle, Square, RotateCw, PenTool, Volume2, VolumeX,
-  Camera, Power, Wifi, Usb, Clock, RefreshCw, Maximize2, Minimize2,
-  MousePointerClick, ArrowLeft, Home, Layers, Tv2, X, Move
+  Apple, ArrowLeft, Camera, Circle, Home, Layers, Loader2, Maximize2,
+  MousePointerClick, Move, PenTool, Power, RefreshCw, RotateCw, Save,
+  Square, Trash2, Tv2, Usb, Volume2, VolumeX, Wifi, X,
 } from 'lucide-react';
-import { MirrorSession } from '../App';
+import { canControlSession, type MirrorSession } from '../types/session';
+import { NativeH264Decoder } from '../utils/nativeH264Decoder';
 import { YuvWebGLRenderer } from '../utils/yuvRenderer';
+import { useCanvasRecording } from '../hooks/useCanvasRecording';
 
+export interface MirrorPageHandle { finalizeRecording(): Promise<boolean>; }
 interface MirrorPageProps {
   session: MirrorSession;
   isFullScreen: boolean;
   isStreamMode: boolean;
-  onSetStreamMode: (enable: boolean) => void;
-  onToggleFullScreen: () => void;
-  onDisconnect: () => void;
+  onSetStreamMode(enable: boolean): void;
+  onToggleFullScreen(): void;
+  onDisconnect(): Promise<void>;
 }
+type Point = { x: number; y: number };
+type StreamStatus = 'connecting' | 'waiting' | 'live' | 'error';
 
-export const MirrorPage: React.FC<MirrorPageProps> = ({
-  session,
-  isFullScreen,
-  isStreamMode,
-  onSetStreamMode,
-  onToggleFullScreen,
-  onDisconnect,
-}) => {
-  const [status, setStatus] = useState<'connecting' | 'live' | 'error'>(session.isDemo ? 'live' : 'connecting');
-  const [statusText, setStatusText] = useState(session.isDemo ? 'Simulasi Aktif' : 'Menghubungkan ke HP...');
-  const [fps, setFps] = useState(session.isDemo ? 60 : 0);
-  const [latency, setLatency] = useState(session.isDemo ? 42 : 0);
-  const [isRecording, setIsRecording] = useState(false);
+export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function MirrorPage({
+  session, isFullScreen, isStreamMode, onSetStreamMode, onToggleFullScreen, onDisconnect,
+}, ref) {
+  const [status, setStatus] = useState<StreamStatus>(session.isDemo ? 'live' : 'connecting');
+  const [statusText, setStatusText] = useState('Menghubungkan ke perangkat...');
+  const [deviceName, setDeviceName] = useState(session.deviceName);
+  const [sourceUrl, setSourceUrl] = useState(session.wsUrl);
+  const [retry, setRetry] = useState(0);
+  const [fps, setFps] = useState(0);
   const [isMuted, setIsMuted] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
   const [isAnnotating, setIsAnnotating] = useState(false);
   const [isControlEnabled, setIsControlEnabled] = useState(true);
   const [adbReady, setAdbReady] = useState(false);
-  const [tapRipple, setTapRipple] = useState<{ x: number; y: number } | null>(null);
-  const [recSeconds, setRecSeconds] = useState(0);
-  const [orientation, setOrientation] = useState<'portrait' | 'landscape'>('portrait');
+  const [rotation, setRotation] = useState(0);
   const [canvasSize, setCanvasSize] = useState({ width: 540, height: 1170 });
   const [boxSize, setBoxSize] = useState({ width: 800, height: 600 });
-
-  // ── Stream Mode (OBS / TikTok Studio) ──────────────────────────────────────
-  const [streamHoverControls, setStreamHoverControls] = useState(false);
-
+  const [hoverControls, setHoverControls] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
+  const [inputError, setInputError] = useState('');
+  const [tapRipple, setTapRipple] = useState<Point | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const dragStartRef = useRef<{ nx: number; ny: number; x: number; y: number; time: number } | null>(null);
-  const lastWheelRef = useRef<number>(0);
+  const lastSourceFrameRef = useRef<HTMLCanvasElement | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
-  const isMutedRef = useRef(isMuted);
-  isMutedRef.current = isMuted;
-
-  // Web Audio API PCM16 player refs
+  const dimensionsRef = useRef({ width: 540, height: 1170 });
+  const sourceDimensionsRef = useRef({ width: 540, height: 1170 });
+  const rotationRef = useRef(0);
+  rotationRef.current = rotation;
+  const strokesRef = useRef<Point[][]>([]);
+  const activeStrokeRef = useRef<Point[] | null>(null);
+  const dragRef = useRef<{ x: number; y: number; nx: number; ny: number; time: number } | null>(null);
+  const lastWheelRef = useRef(0);
+  const frameStatsRef = useRef({ count: 0, start: performance.now() });
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const nextAudioTimeRef = useRef<number>(0);
-  const audioRecordDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const audioDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const monitorGainRef = useRef<GainNode | null>(null);
+  const nextAudioTimeRef = useRef(0);
+  const audioSourcesRef = useRef(new Set<AudioBufferSourceNode>());
+  const audioFormatRef = useRef({ sampleRate: session.platform === 'ios' ? 44100 : 48000, channels: 2 });
+  const mutedRef = useRef(false);
+  mutedRef.current = isMuted;
 
-  // H.264 TinyH264 Worker + WebGL YUV renderer refs
-  const h264WorkerRef = useRef<Worker | null>(null);
-  const h264ReadyRef = useRef<boolean>(false);
-  const h264QueueRef = useRef<Uint8Array[]>([]);
-  const yuvRendererRef = useRef<YuvWebGLRenderer | null>(null);
-  const yuvRendererCanvasRef = useRef<HTMLCanvasElement | null>(null);
-
-  const playPcmAudio = (pcmBytes: Uint8Array) => {
-    if (isMutedRef.current) return;
+  const getAudioGraph = useCallback(() => {
+    if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+      const context = new AudioContext({ latencyHint: 'interactive' });
+      audioCtxRef.current = context;
+      audioDestRef.current = context.createMediaStreamDestination();
+      monitorGainRef.current = context.createGain();
+      monitorGainRef.current.gain.value = mutedRef.current ? 0 : 1;
+      monitorGainRef.current.connect(context.destination);
+      nextAudioTimeRef.current = context.currentTime;
+    }
+    return { context: audioCtxRef.current, destination: audioDestRef.current!, monitor: monitorGainRef.current! };
+  }, []);
+  const unlockAudio = useCallback(async () => {
     try {
-      const SAMPLE_RATE = 48000;
-      if (!audioCtxRef.current) {
-        audioCtxRef.current = new AudioContext({ latencyHint: 'interactive', sampleRate: SAMPLE_RATE });
-        nextAudioTimeRef.current = audioCtxRef.current.currentTime;
-        // Buat MediaStreamDestination untuk rekaman (audio dialirkan ke sini DAN ke speaker)
-        audioRecordDestRef.current = audioCtxRef.current.createMediaStreamDestination();
-      }
-      const ctx = audioCtxRef.current;
-      if (ctx.state === 'suspended') {
-        ctx.resume().catch(() => {});
-        return;
-      }
+      const { context } = getAudioGraph();
+      if (context.state === 'suspended') await context.resume();
+      setAudioUnlocked(context.state === 'running');
+    } catch { setInputError('Suara belum bisa diaktifkan. Coba klik layar kembali.'); }
+  }, [getAudioGraph]);
+  const getRecordingAudio = useCallback(async () => {
+    const { context, destination } = getAudioGraph();
+    if (context.state === 'suspended') await context.resume();
+    setAudioUnlocked(context.state === 'running');
+    return destination.stream;
+  }, [getAudioGraph]);
+  const recording = useCanvasRecording(canvasRef, getRecordingAudio);
+  useImperativeHandle(ref, () => ({ finalizeRecording: recording.finalize }), [recording.finalize]);
+  useEffect(() => { if (monitorGainRef.current) monitorGainRef.current.gain.value = isMuted ? 0 : 1; }, [isMuted]);
 
-      const frameCount = Math.floor(pcmBytes.byteLength / 4);
-      if (frameCount <= 0) return;
-
-      const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
-      const audioBuffer = ctx.createBuffer(2, frameCount, SAMPLE_RATE);
-      const leftChannel = audioBuffer.getChannelData(0);
-      const rightChannel = audioBuffer.getChannelData(1);
-
-      for (let i = 0; i < frameCount; i++) {
-        leftChannel[i] = view.getInt16(i * 4, true) / 32768;
-        rightChannel[i] = view.getInt16(i * 4 + 2, true) / 32768;
+  const playPcmAudio = useCallback((bytes: Uint8Array) => {
+    try {
+      const { context, destination, monitor } = getAudioGraph();
+      if (context.state !== 'running') return;
+      const { sampleRate, channels } = audioFormatRef.current;
+      const frames = Math.floor(bytes.byteLength / (2 * channels));
+      if (!frames) return;
+      const buffer = context.createBuffer(channels, frames, sampleRate);
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      for (let channel = 0; channel < channels; channel++) {
+        const output = buffer.getChannelData(channel);
+        for (let i = 0; i < frames; i++) output[i] = view.getInt16((i * channels + channel) * 2, true) / 32768;
       }
-
-      const source = ctx.createBufferSource();
-      source.buffer = audioBuffer;
-      source.connect(ctx.destination);
-      // Juga kirim ke stream rekaman jika ada
-      if (audioRecordDestRef.current) {
-        source.connect(audioRecordDestRef.current);
+      const now = context.currentTime;
+      if (nextAudioTimeRef.current - now > 0.25) {
+        for (const source of audioSourcesRef.current) { try { source.stop(); } catch {} }
+        audioSourcesRef.current.clear();
+        nextAudioTimeRef.current = now;
       }
-
-      const now = ctx.currentTime;
-      if (nextAudioTimeRef.current < now || nextAudioTimeRef.current - now > 0.25) {
-        nextAudioTimeRef.current = now + 0.03;
-      }
+      if (nextAudioTimeRef.current < now) nextAudioTimeRef.current = now + 0.02;
+      const source = context.createBufferSource();
+      source.buffer = buffer;
+      source.connect(monitor);
+      source.connect(destination);
+      audioSourcesRef.current.add(source);
+      source.onended = () => { source.disconnect(); audioSourcesRef.current.delete(source); };
       source.start(nextAudioTimeRef.current);
-      nextAudioTimeRef.current += audioBuffer.duration;
-    } catch {}
-  };
+      nextAudioTimeRef.current += buffer.duration;
+    } catch { /* A disconnect can close the audio context while its last packet arrives. */ }
+  }, [getAudioGraph]);
 
-  const unlockAudio = () => {
-    if (audioUnlocked) return;
-    setAudioUnlocked(true);
-    if (!audioCtxRef.current) {
-      audioCtxRef.current = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
-      nextAudioTimeRef.current = audioCtxRef.current.currentTime;
-      audioRecordDestRef.current = audioCtxRef.current.createMediaStreamDestination();
+  const drawFrame = useCallback((source: CanvasImageSource, sourceWidth: number, sourceHeight: number, receivedFrame = true) => {
+    const canvas = canvasRef.current;
+    if (!canvas || sourceWidth <= 0 || sourceHeight <= 0 || sourceWidth > 8192 || sourceHeight > 8192) return;
+    if (receivedFrame) {
+      if (!lastSourceFrameRef.current) lastSourceFrameRef.current = document.createElement('canvas');
+      const lastFrame = lastSourceFrameRef.current;
+      if (lastFrame.width !== sourceWidth || lastFrame.height !== sourceHeight) {
+        lastFrame.width = sourceWidth;
+        lastFrame.height = sourceHeight;
+      }
+      lastFrame.getContext('2d', { alpha: false })?.drawImage(source, 0, 0, sourceWidth, sourceHeight);
     }
-    if (audioCtxRef.current.state === 'suspended') {
-      audioCtxRef.current.resume().catch(() => {});
+    sourceDimensionsRef.current = { width: sourceWidth, height: sourceHeight };
+    const turn = rotationRef.current;
+    const width = turn % 180 ? sourceHeight : sourceWidth;
+    const height = turn % 180 ? sourceWidth : sourceHeight;
+    if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+    if (dimensionsRef.current.width !== width || dimensionsRef.current.height !== height) {
+      dimensionsRef.current = { width, height };
+      setCanvasSize({ width, height });
+      strokesRef.current = [];
     }
-  };
-
-  // Real WebSocket stream receiver
-  const connectWebSocket = () => {
-    if (session.isDemo) return;
-    if (wsRef.current) {
-      wsRef.current.close();
+    const context = canvas.getContext('2d', { alpha: false });
+    if (!context) throw new Error('Canvas video tidak tersedia.');
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    context.clearRect(0, 0, width, height);
+    context.translate(width / 2, height / 2);
+    context.rotate(turn * Math.PI / 180);
+    context.drawImage(source, -sourceWidth / 2, -sourceHeight / 2, sourceWidth, sourceHeight);
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    context.strokeStyle = '#2dd4bf';
+    context.lineWidth = Math.max(3, width / 220);
+    context.lineCap = 'round';
+    context.lineJoin = 'round';
+    for (const stroke of strokesRef.current) {
+      if (stroke.length < 2) continue;
+      context.beginPath();
+      context.moveTo(stroke[0].x * width, stroke[0].y * height);
+      for (const point of stroke.slice(1)) context.lineTo(point.x * width, point.y * height);
+      context.stroke();
     }
-
-    setStatus('connecting');
-    setStatusText(`Menghubungkan ke ${session.wsUrl}...`);
-
-    const ws = new WebSocket(session.wsUrl);
-    ws.binaryType = 'arraybuffer';
-    wsRef.current = ws;
-
-    let frameCount = 0;
-    let lastFpsTick = performance.now();
-    let lastFrameArrival = performance.now();
-    let isDecoding = false;
-    let pendingFrame: Uint8Array | null = null;
-
-    // Setup H.264 WASM Worker
-    if (h264WorkerRef.current) {
-      h264WorkerRef.current.terminate();
-      h264WorkerRef.current = null;
-    }
-    h264ReadyRef.current = false;
-    h264QueueRef.current = [];
-
-    const worker = new Worker(new URL('../workers/h264.worker.ts', import.meta.url), {
-      type: 'module',
-    });
-    h264WorkerRef.current = worker;
-
-    const sendNalToWorker = (nal: Uint8Array) => {
-      const copy = new Uint8Array(nal);
-      worker.postMessage(
-        { type: 'decode', renderStateId: 1, data: copy.buffer, offset: 0, length: copy.byteLength },
-        [copy.buffer]
-      );
-    };
-
-    worker.onmessage = (ev) => {
-      const msg = ev.data;
-      if (msg.type === 'decoderReady') {
-        h264ReadyRef.current = true;
-        const queued = h264QueueRef.current;
-        h264QueueRef.current = [];
-        for (const nal of queued) {
-          sendNalToWorker(nal);
-        }
-      } else if (msg.type === 'pictureReady') {
-        const w = msg.width as number;
-        const h = msg.height as number;
-        const yuv = new Uint8Array(msg.data as ArrayBuffer);
-        const canvas = canvasRef.current;
-        if (canvas) {
-          if (canvas.width !== w || canvas.height !== h) {
-            setCanvasSize({ width: w, height: h });
-            setOrientation(w > h ? 'landscape' : 'portrait');
-          }
-          if (!yuvRendererRef.current || yuvRendererCanvasRef.current !== canvas) {
-            yuvRendererRef.current = new YuvWebGLRenderer(canvas);
-            yuvRendererCanvasRef.current = canvas;
-            canvas.addEventListener('webglcontextlost', (e) => {
-              e.preventDefault();
-              yuvRendererRef.current = null;
-            });
-          }
-          yuvRendererRef.current?.render(yuv, w, h);
-        }
-
-        const now = performance.now();
-        const delta = Math.round(now - lastFrameArrival);
-        lastFrameArrival = now;
-        if (delta > 0 && delta < 500) setLatency(delta);
-
-        frameCount++;
-        if (now - lastFpsTick >= 1000) {
-          setFps(frameCount);
-          frameCount = 0;
-          lastFpsTick = now;
-        }
-        setStatusText('Live (H.264)');
-      }
-    };
-
-    const decodeAndDraw = async (frameBytes: Uint8Array) => {
-      isDecoding = true;
-      try {
-        const jpegBlob = new Blob([new Uint8Array(frameBytes)], { type: 'image/jpeg' });
-        const bitmap = await createImageBitmap(jpegBlob);
-        const canvas = canvasRef.current;
-        if (canvas) {
-          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
-            canvas.width = bitmap.width;
-            canvas.height = bitmap.height;
-            setCanvasSize({ width: bitmap.width, height: bitmap.height });
-            setOrientation(bitmap.width > bitmap.height ? 'landscape' : 'portrait');
-          }
-          const ctx = canvas.getContext('2d');
-          ctx?.drawImage(bitmap, 0, 0);
-        }
-        bitmap.close();
-        setStatusText('Live');
-      } catch {
-      } finally {
-        isDecoding = false;
-        if (pendingFrame) {
-          const next = pendingFrame;
-          pendingFrame = null;
-          decodeAndDraw(next);
-        }
-      }
-    };
-
-    ws.onopen = () => {
-      setStatus('live');
-      setStatusText('Terhubung (Menunggu frame...)');
-    };
-
-    ws.onmessage = (event) => {
-      if (typeof event.data === 'string') {
-        try {
-          const info = JSON.parse(event.data);
-          if (info.type === 'info' && info.width && info.height) {
-            setCanvasSize({ width: info.width, height: info.height });
-            setOrientation(info.width > info.height ? 'landscape' : 'portrait');
-          }
-        } catch {}
-        return;
-      }
-
-      const buf = new Uint8Array(event.data as ArrayBuffer);
-      if (buf.length < 2) return;
-
-      // 0x02 = PCM16 Audio chunk
-      if (buf[0] === 0x02) {
-        playPcmAudio(buf.subarray(1));
-        return;
-      }
-
-      // 0x03 = H.264 NAL Unit(s)
-      if (buf[0] === 0x03) {
-        const nal = buf.subarray(1);
-        if (h264ReadyRef.current) {
-          sendNalToWorker(nal);
-        } else {
-          if (h264QueueRef.current.length < 30) {
-            h264QueueRef.current.push(new Uint8Array(nal));
-          }
-        }
-        return;
-      }
-
-      // 0x01 = JPEG fallback
-      if (buf[0] !== 0x01) return;
-
+    if (receivedFrame) {
       const now = performance.now();
-      const delta = Math.round(now - lastFrameArrival);
-      lastFrameArrival = now;
-      if (delta > 0 && delta < 500) setLatency(delta);
-
-      frameCount++;
-      if (now - lastFpsTick >= 1000) {
-        setFps(frameCount);
-        frameCount = 0;
-        lastFpsTick = now;
+      const stats = frameStatsRef.current;
+      stats.count++;
+      if (now - stats.start >= 1000) {
+        setFps(Math.round(stats.count * 1000 / (now - stats.start)));
+        frameStatsRef.current = { count: 0, start: now };
       }
-
-      const jpegData = buf.subarray(1);
-      if (isDecoding) {
-        pendingFrame = jpegData;
-      } else {
-        decodeAndDraw(jpegData);
-      }
-    };
-
-    ws.onerror = () => {
-      setStatus('error');
-      setStatusText('Gagal terhubung. Pastikan app Mirror Euy di HP sudah "Mulai Mirroring".');
-    };
-
-    ws.onclose = () => {
-      setStatus('error');
-      setStatusText((prev) => (prev.startsWith('Gagal') ? prev : 'Koneksi terputus dari HP.'));
-      setFps(0);
-    };
-  };
-
-  useEffect(() => {
-    if (!session.isDemo) {
-      connectWebSocket();
-      return () => {
-        wsRef.current?.close();
-        h264WorkerRef.current?.terminate();
-        h264WorkerRef.current = null;
-        audioCtxRef.current?.close();
-        audioCtxRef.current = null;
-      };
+      setStatus('live');
     }
-  }, [session]);
+  }, []);
 
-  // ── ResizeObserver untuk compute canvas display size ───────────────────────
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const updateSize = () => {
-      // Di stream mode: gunakan seluruh area tanpa padding
-      const pad = (isFullScreen || isStreamMode) ? 0 : 24;
-      setBoxSize({
-        width: Math.max(100, el.clientWidth - pad),
-        height: Math.max(100, el.clientHeight - pad),
-      });
-    };
-    updateSize();
-    const ro = new ResizeObserver(updateSize);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [isFullScreen, isStreamMode]);
+  const redrawLastFrame = useCallback(() => {
+    const frame = lastSourceFrameRef.current;
+    if (frame) drawFrame(frame, frame.width, frame.height, false);
+  }, [drawFrame]);
 
-  // ── ADB control status ─────────────────────────────────────────────────────
   useEffect(() => {
     if (session.isDemo) return;
-    const api = (window as any).electronAPI;
-    if (!api?.checkControlAdb) return;
-
-    let cancelled = false;
-    const check = async () => {
+    let disposed = false;
+    let fatalDecoderError = false;
+    let nativeDecoder: NativeH264Decoder | null = null;
+    let worker: Worker | null = null;
+    let workerReady = false;
+    let queuedNals: Uint8Array[] = [];
+    let jpegBusy = false;
+    let pendingJpeg: Uint8Array | null = null;
+    let androidCanvas: HTMLCanvasElement | null = null;
+    let androidRenderer: YuvWebGLRenderer | null = null;
+    let socket: WebSocket | null = null;
+    setStatus('connecting');
+    setStatusText(session.platform === 'ios' ? 'Menunggu gambar dari iPhone...' : 'Menghubungkan ke Android...');
+    setFps(0);
+    frameStatsRef.current = { count: 0, start: performance.now() };
+    const fail = (message: string) => {
+      if (disposed) return;
+      fatalDecoderError = true;
+      setStatus('error'); setStatusText(message); setFps(0);
+    };
+    const sendToWorker = (nal: Uint8Array) => {
+      const copy = new Uint8Array(nal);
+      worker?.postMessage({ type: 'decode', renderStateId: 1, data: copy.buffer, offset: 0, length: copy.length }, [copy.buffer]);
+    };
+    const decodeJpeg = async (bytes: Uint8Array): Promise<void> => {
+      jpegBusy = true;
       try {
-        const res = await api.checkControlAdb();
-        if (!cancelled) setAdbReady(!!res?.ready);
-      } catch {}
-    };
-    check();
-    const timer = setInterval(check, 4000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [session.isDemo]);
-
-  // ── Keyboard input → ADB ──────────────────────────────────────────────────
-  useEffect(() => {
-    if (session.isDemo || !isControlEnabled || !adbReady || status !== 'live') return;
-    const api = (window as any).electronAPI;
-    if (!api?.sendPhoneInput) return;
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' || e.key === 'F10' || e.key === 'F11') return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key === 'Backspace') {
-        e.preventDefault();
-        api.sendPhoneInput({ type: 'key', keyCode: 67 });
-      } else if (e.key === 'Enter') {
-        e.preventDefault();
-        api.sendPhoneInput({ type: 'key', keyCode: 66 });
-      } else if (e.key.length === 1 && /^[\x20-\x7E]$/.test(e.key)) {
-        e.preventDefault();
-        api.sendPhoneInput({ type: 'text', text: e.key });
+        const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' }));
+        try { if (!disposed) drawFrame(bitmap, bitmap.width, bitmap.height); }
+        finally { bitmap.close(); }
+      } catch { /* Keep the last complete frame while waiting for the next JPEG. */ }
+      finally {
+        jpegBusy = false;
+        if (pendingJpeg && !disposed) { const next = pendingJpeg; pendingJpeg = null; void decodeJpeg(next); }
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [session.isDemo, isControlEnabled, adbReady, status, isStreamMode]);
+    try {
+      if (session.platform === 'ios') {
+        nativeDecoder = new NativeH264Decoder({
+          output: frame => {
+            try { if (!disposed) drawFrame(frame, frame.displayWidth, frame.displayHeight); }
+            catch (error) { fail(error instanceof Error ? error.message : 'Gagal menampilkan video iPhone.'); }
+            finally { frame.close(); }
+          },
+          error: fail,
+          waiting: () => { if (!disposed && !fatalDecoderError) { setStatus('waiting'); setStatusText('Menyelaraskan gambar iPhone...'); } },
+          resync: () => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'resync' })); },
+        });
+      } else {
+        worker = new Worker(new URL('../workers/h264.worker.ts', import.meta.url), { type: 'module' });
+        worker.onerror = () => fail('Decoder Android gagal dimuat. Coba sambungkan kembali.');
+        worker.onmessage = event => {
+          if (disposed || fatalDecoderError) return;
+          const message = event.data;
+          if (message.type === 'decoderReady') {
+            workerReady = true;
+            for (const nal of queuedNals) sendToWorker(nal);
+            queuedNals = [];
+          } else if (message.type === 'pictureReady') {
+            try {
+              if (!androidCanvas) androidCanvas = document.createElement('canvas');
+              if (!androidRenderer) androidRenderer = new YuvWebGLRenderer(androidCanvas);
+              androidRenderer.render(new Uint8Array(message.data), message.width, message.height);
+              drawFrame(androidCanvas, message.width, message.height);
+            } catch (error) { fail(error instanceof Error ? error.message : 'Gagal menampilkan video Android.'); }
+          }
+        };
+      }
+      socket = new WebSocket(sourceUrl);
+      socket.binaryType = 'arraybuffer';
+      wsRef.current = socket;
+      socket.onopen = () => {
+        if (!disposed && !fatalDecoderError) { setStatus('waiting'); setStatusText('Terhubung. Menunggu gambar dari perangkat...'); }
+      };
+      socket.onmessage = event => {
+        if (disposed || fatalDecoderError) return;
+        if (typeof event.data === 'string') {
+          try {
+            const info = JSON.parse(event.data);
+            if (info.type === 'info') {
+              if (typeof info.device === 'string' && info.device.trim()) setDeviceName(info.device.slice(0, 120));
+              if ([8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000].includes(info.audioSampleRate)) audioFormatRef.current.sampleRate = info.audioSampleRate;
+              if (info.audioChannels === 1 || info.audioChannels === 2) audioFormatRef.current.channels = info.audioChannels;
+            } else if (info.type === 'reset') nativeDecoder?.reset();
+            else if (info.type === 'status' && info.status === 'waiting') {
+              nativeDecoder?.reset();
+              setStatus('waiting');
+              setStatusText(typeof info.message === 'string' ? info.message : 'Pilih Mirror Euy lagi dari Pencerminan Layar iPhone.');
+              setFps(0);
+            }
+          } catch { /* Unknown metadata must not interrupt independently framed media. */ }
+          return;
+        }
+        const packet = new Uint8Array(event.data as ArrayBuffer);
+        if (packet.length < 2) return;
+        if (packet[0] === 0x02) playPcmAudio(packet.subarray(1));
+        else if (packet[0] === 0x03) {
+          if (nativeDecoder) nativeDecoder.push(packet.subarray(1));
+          else if (workerReady) sendToWorker(packet.subarray(1));
+          else if (queuedNals.length < 30) queuedNals.push(new Uint8Array(packet.subarray(1)));
+        } else if (packet[0] === 0x01) {
+          if (jpegBusy) pendingJpeg = packet.subarray(1);
+          else void decodeJpeg(packet.subarray(1));
+        }
+      };
+      socket.onerror = () => {
+        if (!disposed && !fatalDecoderError) {
+          setStatus('error');
+          setStatusText(session.platform === 'ios' ? 'Koneksi penerima iPhone terputus. Coba hubungkan kembali.' : 'Gagal terhubung. Tekan Mulai Mirroring di aplikasi Android, lalu coba lagi.');
+        }
+      };
+      socket.onclose = () => {
+        if (!disposed && !fatalDecoderError) {
+          setStatus('error');
+          setStatusText(session.platform === 'ios' ? 'Penerima AirPlay terputus. Sambungkan ulang atau kembali ke halaman koneksi.' : 'Koneksi terputus dari Android.');
+          setFps(0);
+        }
+      };
+    } catch (error) { fail(error instanceof Error ? error.message : 'Koneksi video gagal disiapkan.'); }
+    return () => {
+      disposed = true;
+      socket?.close();
+      if (wsRef.current === socket) wsRef.current = null;
+      nativeDecoder?.close(); worker?.terminate();
+      queuedNals = []; pendingJpeg = null;
+    };
+  }, [session.id, session.platform, session.isDemo, sourceUrl, retry, drawFrame, playPcmAudio]);
 
-  // ── Stream mode: resize window ke proporsi HP ──────────────────────────────
   useEffect(() => {
-    const api = (window as any).electronAPI;
-    if (!api?.setStreamMode) return;
-    // Kirim ke main process: { enable, aspectW, aspectH }
-    if (isStreamMode) {
-      api.setStreamMode({
-        enable: true,
-        aspectW: canvasSize.width,
-        aspectH: canvasSize.height,
-      });
-    } else {
-      api.setStreamMode({ enable: false });
-    }
-  }, [isStreamMode, canvasSize]);
-
-  const showRipple = (x: number, y: number) => {
-    setTapRipple({ x, y });
-    setTimeout(() => setTapRipple(null), 220);
-  };
-
-  const getNormalizedCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
-    return { nx, ny, x: e.clientX - rect.left, y: e.clientY - rect.top };
-  };
-
-  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    unlockAudio();
-    if (!isControlEnabled || isAnnotating || session.isDemo || !adbReady || e.button !== 0) return;
-    const pos = getNormalizedCoords(e);
-    dragStartRef.current = { ...pos, time: performance.now() };
-  };
-
-  const handleCanvasMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const start = dragStartRef.current;
-    dragStartRef.current = null;
-    if (!start || !isControlEnabled || isAnnotating || session.isDemo || !adbReady || e.button !== 0) return;
-
-    const end = getNormalizedCoords(e);
-    const dx = end.x - start.x;
-    const dy = end.y - start.y;
-    const dist = Math.hypot(dx, dy);
-    const isLandscape = canvasSize.width > canvasSize.height;
-    const api = (window as any).electronAPI;
-
-    showRipple(end.x, end.y);
-
-    if (dist < 10) {
-      api?.sendPhoneInput?.({
-        type: 'tap',
-        nx: end.nx,
-        ny: end.ny,
-        isLandscape,
-      });
-    } else {
-      const durationMs = Math.min(1000, Math.max(120, Math.round(performance.now() - start.time)));
-      api?.sendPhoneInput?.({
-        type: 'swipe',
-        nx1: start.nx,
-        ny1: start.ny,
-        nx2: end.nx,
-        ny2: end.ny,
-        durationMs,
-        isLandscape,
-      });
-    }
-  };
-
-  const handleCanvasWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    if (!isControlEnabled || isAnnotating || session.isDemo || !adbReady) return;
-    const now = performance.now();
-    if (now - lastWheelRef.current < 220) return;
-    lastWheelRef.current = now;
-
-    const isLandscape = canvasSize.width > canvasSize.height;
-    const api = (window as any).electronAPI;
-    const ny1 = e.deltaY > 0 ? 0.65 : 0.35;
-    const ny2 = e.deltaY > 0 ? 0.35 : 0.65;
-    api?.sendPhoneInput?.({
-      type: 'swipe',
-      nx1: 0.5,
-      ny1,
-      nx2: 0.5,
-      ny2,
-      durationMs: 180,
-      isLandscape,
+    if (session.platform !== 'ios' || !window.electronAPI?.onAirplayStatus) return;
+    return window.electronAPI.onAirplayStatus(state => {
+      if (state.deviceName) setDeviceName(state.deviceName);
+      if (state.wsUrl && state.wsUrl !== sourceUrl) setSourceUrl(state.wsUrl);
+      if (state.status === 'error') {
+        setStatus('error'); setStatusText(state.error || 'Penerima AirPlay berhenti. Kembali ke halaman koneksi untuk mencoba lagi.'); setFps(0);
+      } else if (state.status === 'ready' || state.status === 'stopped') {
+        setStatus('waiting'); setStatusText('Mirroring iPhone berhenti. Pilih Mirror Euy lagi dari Pencerminan Layar.'); setFps(0);
+      }
     });
-  };
+  }, [session.platform, sourceUrl]);
 
-  const sendNavKey = (keyCode: number) => {
-    if (session.isDemo || !adbReady) return;
-    const api = (window as any).electronAPI;
-    api?.sendPhoneInput?.({ type: 'key', keyCode });
-  };
-
-  useEffect(() => {
-    if (!isRecording) { setRecSeconds(0); return; }
-    const t = setInterval(() => setRecSeconds(s => s + 1), 1000);
-    return () => clearInterval(t);
-  }, [isRecording]);
-
-  // Demo simulation animation
   useEffect(() => {
     if (!session.isDemo) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    let frame = 0;
-    let raf: number;
-
+    const demo = document.createElement('canvas'); demo.width = 540; demo.height = 1170;
+    const context = demo.getContext('2d');
+    if (!context) return;
+    let animation = 0; let tick = 0;
     const draw = () => {
-      frame++;
-      const W = canvas.width, H = canvas.height;
-      const grad = ctx.createLinearGradient(0, 0, W, H);
-      grad.addColorStop(0, `hsl(${220 + Math.sin(frame * 0.01) * 10}, 70%, 15%)`);
-      grad.addColorStop(1, `hsl(${260 + Math.cos(frame * 0.01) * 10}, 60%, 10%)`);
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, W, H);
-
-      ctx.fillStyle = 'rgba(255,255,255,0.08)';
-      ctx.fillRect(0, 0, W, 44);
-      ctx.fillStyle = 'white';
-      ctx.font = '12px Inter, sans-serif';
-      ctx.fillText('DEMO MODE', 14, 28);
-
-      const iconSize = W < 400 ? 46 : 56;
-      const cols = Math.max(2, Math.floor(W / (iconSize + 24)));
-      const startX = (W - cols * (iconSize + 24) + 24) / 2;
-      const colors = ['#EF4444','#F97316','#EAB308','#22C55E','#3B82F6','#8B5CF6','#EC4899','#06B6D4'];
-      for (let i = 0; i < 8; i++) {
-        const col = i % cols;
-        const row = Math.floor(i / cols);
-        ctx.fillStyle = colors[i];
-        ctx.beginPath();
-        ctx.roundRect(startX + col * (iconSize + 24), 80 + row * (iconSize + 44), iconSize, iconSize, 12);
-        ctx.fill();
-      }
-
-      raf = requestAnimationFrame(draw);
+      tick++;
+      const gradient = context.createLinearGradient(0, 0, 540, 1170);
+      gradient.addColorStop(0, `hsl(${220 + Math.sin(tick * 0.01) * 10},70%,15%)`);
+      gradient.addColorStop(1, '#261447'); context.fillStyle = gradient; context.fillRect(0, 0, 540, 1170);
+      context.fillStyle = 'white'; context.font = '20px sans-serif'; context.fillText('DEMO MODE', 24, 40);
+      ['#ef4444', '#f97316', '#eab308', '#22c55e', '#3b82f6', '#8b5cf6', '#ec4899', '#06b6d4'].forEach((color, i) => {
+        context.fillStyle = color; context.beginPath(); context.roundRect(55 + i % 4 * 115, 100 + Math.floor(i / 4) * 120, 74, 74, 16); context.fill();
+      });
+      drawFrame(demo, 540, 1170); animation = requestAnimationFrame(draw);
     };
+    draw(); return () => cancelAnimationFrame(animation);
+  }, [session.isDemo, drawFrame]);
 
-    draw();
-    return () => cancelAnimationFrame(raf);
-  }, [session.isDemo, orientation]);
-
-  const toggleRecord = async () => {
-    if (isRecording) {
-      recorderRef.current?.stop();
-      setIsRecording(false);
-      return;
-    }
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    chunksRef.current = [];
-
-    // Pastikan AudioContext & audioRecordDestRef sudah ada sebelum rekam
-    if (!audioCtxRef.current) {
-      audioCtxRef.current = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
-      nextAudioTimeRef.current = audioCtxRef.current.currentTime;
-      audioRecordDestRef.current = audioCtxRef.current.createMediaStreamDestination();
-    }
-    if (!audioRecordDestRef.current) {
-      audioRecordDestRef.current = audioCtxRef.current.createMediaStreamDestination();
-    }
-    if (audioCtxRef.current.state === 'suspended') {
-      await audioCtxRef.current.resume().catch(() => {});
-    }
-
-    // Gabungkan video dari canvas + audio dari Web Audio API
-    const videoStream = canvas.captureStream(60);
-
-    // Tambahkan audio track — buat silent node dulu agar track selalu ada
-    const ctx = audioCtxRef.current;
-    const silentBuffer = ctx.createBuffer(2, ctx.sampleRate * 0.1, ctx.sampleRate);
-    const silentSrc = ctx.createBufferSource();
-    silentSrc.buffer = silentBuffer;
-    silentSrc.loop = true;
-    silentSrc.connect(audioRecordDestRef.current);
-    silentSrc.start();
-
-    const audioTrack = audioRecordDestRef.current.stream.getAudioTracks()[0];
-    if (audioTrack) videoStream.addTrack(audioTrack);
-
-    // Pilih format terbaik yang didukung Electron: coba webm dulu (pasti support), nanti dikonversi ke mp4 di main process
-    const formatCandidates = [
-      { mimeType: 'video/webm;codecs=vp9,opus', ext: 'webm' },
-      { mimeType: 'video/webm;codecs=vp8,opus', ext: 'webm' },
-      { mimeType: 'video/webm', ext: 'webm' },
-    ];
-    const chosenFormat = formatCandidates.find(f => MediaRecorder.isTypeSupported(f.mimeType))
-      ?? { mimeType: 'video/webm', ext: 'webm' };
-
-    const recorder = new MediaRecorder(videoStream, { mimeType: chosenFormat.mimeType });
-    recorder.ondataavailable = (e) => {
-      if (e.data.size > 0) chunksRef.current.push(e.data);
+  useEffect(() => {
+    const element = containerRef.current;
+    if (!element) return;
+    const update = () => {
+      const pad = isFullScreen || isStreamMode ? 0 : 24;
+      setBoxSize({ width: Math.max(1, element.clientWidth - pad), height: Math.max(1, element.clientHeight - pad) });
     };
-    recorder.onstop = async () => {
-      silentSrc.stop();
-      silentSrc.disconnect();
-      const blob = new Blob(chunksRef.current, { type: chosenFormat.mimeType });
-      const arrayBuf = await blob.arrayBuffer();
-      const api = (window as any).electronAPI;
-      if (api?.saveRecording) {
-        await api.saveRecording({
-          defaultName: `MirrorEuy_${Date.now()}.webm`,
-          buffer: new Uint8Array(arrayBuf),
-          convertToMp4: true,
-        });
-      }
+    const observer = new ResizeObserver(update); observer.observe(element); update();
+    return () => observer.disconnect();
+  }, [isFullScreen, isStreamMode]);
+  useEffect(() => { void window.electronAPI?.setStreamMode({ enable: isStreamMode, aspectW: canvasSize.width, aspectH: canvasSize.height }); }, [isStreamMode, canvasSize]);
+
+  const controlAvailable = canControlSession(session);
+  useEffect(() => {
+    if (!controlAvailable || !session.adbSerial || !window.electronAPI?.checkControlAdb) { setAdbReady(false); return; }
+    let disposed = false;
+    const check = async () => {
+      try { const result = await window.electronAPI!.checkControlAdb(session.adbSerial!); if (!disposed) setAdbReady(!!result.ready); }
+      catch { if (!disposed) setAdbReady(false); }
     };
-    recorder.start(1000); // timeslice 1 detik agar data tidak hilang jika crash
-    recorderRef.current = recorder;
-    setIsRecording(true);
+    void check(); const timer = setInterval(check, 4000);
+    return () => { disposed = true; clearInterval(timer); };
+  }, [controlAvailable, session.adbSerial]);
+  const sendInput = useCallback((payload: { type: 'tap' | 'swipe' | 'key' | 'text'; [key: string]: unknown }) => {
+    if (!controlAvailable || !session.adbSerial || !adbReady || !isControlEnabled || status !== 'live') return;
+    void window.electronAPI?.sendPhoneInput({ ...payload, serial: session.adbSerial }).then(result => {
+      if (!result.success) setInputError(result.error || 'Kontrol Android gagal. Periksa koneksi USB.');
+    }).catch(() => setInputError('Kontrol Android gagal. Periksa koneksi USB.'));
+  }, [controlAvailable, session.adbSerial, adbReady, isControlEnabled, status]);
+  useEffect(() => {
+    if (!controlAvailable || !adbReady || !isControlEnabled || status !== 'live') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey || (event.target instanceof HTMLElement && ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(event.target.tagName))) return;
+      if (event.key === 'Backspace' || event.key === 'Enter') { event.preventDefault(); sendInput({ type: 'key', keyCode: event.key === 'Backspace' ? 67 : 66 }); }
+      else if (event.key.length === 1 && /^[\x20-\x7e]$/.test(event.key)) { event.preventDefault(); sendInput({ type: 'text', text: event.key }); }
+    };
+    window.addEventListener('keydown', onKeyDown); return () => window.removeEventListener('keydown', onKeyDown);
+  }, [controlAvailable, adbReady, isControlEnabled, status, sendInput]);
+  useEffect(() => () => {
+    for (const source of audioSourcesRef.current) { try { source.stop(); } catch {} }
+    audioSourcesRef.current.clear(); void audioCtxRef.current?.close(); audioCtxRef.current = null;
+  }, []);
+
+  const coordinates = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (event.clientX - bounds.left) / Math.max(1, bounds.width)));
+    const y = Math.max(0, Math.min(1, (event.clientY - bounds.top) / Math.max(1, bounds.height)));
+    const [nx, ny] = rotation === 90 ? [y, 1 - x] : rotation === 180 ? [1 - x, 1 - y] : rotation === 270 ? [1 - y, x] : [x, y];
+    return { x, y, nx, ny };
   };
-
+  const onPointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    void unlockAudio(); if (event.button !== 0) return;
+    event.currentTarget.focus({ preventScroll: true });
+    const point = coordinates(event); event.currentTarget.setPointerCapture(event.pointerId);
+    if (isAnnotating) {
+      const stroke = [{ x: point.x, y: point.y }]; strokesRef.current = [...strokesRef.current.slice(-99), stroke]; activeStrokeRef.current = stroke;
+    } else if (controlAvailable && adbReady && isControlEnabled) dragRef.current = { ...point, time: performance.now() };
+  };
+  const onPointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    const stroke = activeStrokeRef.current;
+    if (!isAnnotating || !stroke || stroke.length >= 2000) return;
+    const point = coordinates(event); stroke.push({ x: point.x, y: point.y });
+    redrawLastFrame();
+  };
+  const onPointerUp = (event: React.PointerEvent<HTMLCanvasElement>) => {
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    activeStrokeRef.current = null;
+    const start = dragRef.current; dragRef.current = null;
+    if (!start || isAnnotating || event.button !== 0) return;
+    const end = coordinates(event); const bounds = event.currentTarget.getBoundingClientRect();
+    const distance = Math.hypot((end.x - start.x) * bounds.width, (end.y - start.y) * bounds.height);
+    const isLandscape = sourceDimensionsRef.current.width > sourceDimensionsRef.current.height;
+    setTapRipple({ x: end.x * 100, y: end.y * 100 }); setTimeout(() => setTapRipple(null), 220);
+    if (distance < 10) sendInput({ type: 'tap', nx: end.nx, ny: end.ny, isLandscape });
+    else sendInput({ type: 'swipe', nx1: start.nx, ny1: start.ny, nx2: end.nx, ny2: end.ny, durationMs: Math.min(1000, Math.max(120, Math.round(performance.now() - start.time))), isLandscape });
+  };
+  const onWheel = (event: React.WheelEvent<HTMLCanvasElement>) => {
+    if (isAnnotating || performance.now() - lastWheelRef.current < 220) return;
+    lastWheelRef.current = performance.now();
+    sendInput({ type: 'swipe', nx1: 0.5, ny1: event.deltaY > 0 ? 0.65 : 0.35, nx2: 0.5, ny2: event.deltaY > 0 ? 0.35 : 0.65, durationMs: 180, isLandscape: sourceDimensionsRef.current.width > sourceDimensionsRef.current.height });
+  };
   const takeScreenshot = () => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const url = canvas.toDataURL('image/png');
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `MirrorEuy_Screenshot_${Date.now()}.png`;
-    a.click();
+    if (!canvasRef.current || status !== 'live') return;
+    const link = document.createElement('a'); link.href = canvasRef.current.toDataURL('image/png'); link.download = `MirrorEuy_Screenshot_${Date.now()}.png`; link.click();
   };
-
-  const fmt = (s: number) => `${String(Math.floor(s / 60)).padStart(2,'0')}:${String(s % 60).padStart(2,'0')}`;
-  const latencyColor = latency < 60 ? 'text-brand-light' : latency < 110 ? 'text-amber-400' : 'text-red-400';
-
-  const scale = Math.min(
-    boxSize.width / Math.max(1, canvasSize.width),
-    boxSize.height / Math.max(1, canvasSize.height)
-  );
+  const disconnect = async () => {
+    if (disconnecting) return;
+    setDisconnecting(true); try { await onDisconnect(); } finally { setDisconnecting(false); }
+  };
+  const hideChrome = isFullScreen || isStreamMode;
+  const scale = Math.min(boxSize.width / canvasSize.width, boxSize.height / canvasSize.height);
   const displayWidth = Math.max(1, Math.floor(canvasSize.width * scale));
   const displayHeight = Math.max(1, Math.floor(canvasSize.height * scale));
+  const time = `${String(Math.floor(recording.seconds / 60)).padStart(2, '0')}:${String(recording.seconds % 60).padStart(2, '0')}`;
+  const buttonClass = 'flex items-center gap-2.5 w-full px-3 py-2.5 rounded-xl text-sm font-medium bg-brand-navy border border-brand-navy-border hover:border-brand-light/50 disabled:opacity-40 disabled:cursor-not-allowed transition-colors';
+  const message = recording.error || inputError;
 
-  // ── Stream Mode layout ─────────────────────────────────────────────────────
-  if (isStreamMode) {
-    return (
-      <div
-        className="flex items-center justify-center w-full h-full bg-black relative"
-        onMouseEnter={() => setStreamHoverControls(true)}
-        onMouseLeave={() => setStreamHoverControls(false)}
-      >
-        {/* Container utama: ref untuk measure */}
-        <div
-          ref={containerRef}
-          className="w-full h-full flex items-center justify-center"
-        >
-          <canvas
-            ref={canvasRef}
-            width={canvasSize.width}
-            height={canvasSize.height}
-            onMouseDown={handleCanvasMouseDown}
-            onMouseUp={handleCanvasMouseUp}
-            onWheel={handleCanvasWheel}
-            style={{
-              width: `${displayWidth}px`,
-              height: `${displayHeight}px`,
-              display: 'block',
-              cursor: isControlEnabled && adbReady && !isAnnotating ? 'pointer' : 'default',
-            }}
-          />
-        </div>
-
-        {/* Tap ripple */}
-        {tapRipple && (
-          <div
-            className="absolute w-6 h-6 -ml-3 -mt-3 rounded-full bg-blue-400/50 border-2 border-white pointer-events-none animate-ping"
-            style={{ left: tapRipple.x, top: tapRipple.y }}
-          />
-        )}
-
-        {/* Floating controls — muncul saat hover */}
-        <div
-          className={`absolute top-3 right-3 flex flex-col items-end gap-2 transition-all duration-300 ${
-            streamHoverControls ? 'opacity-100 translate-y-0' : 'opacity-0 -translate-y-2 pointer-events-none'
-          }`}
-        >
-          <div className="flex items-center gap-1.5">
-            {/* Drag handle untuk geser window borderless */}
-            <div
-              title="Geser jendela"
-              className="app-drag flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/70 backdrop-blur-sm border border-white/20 text-white/80 text-[11px] font-medium cursor-move select-none"
-            >
-              <Move className="w-3 h-3" />
-              Geser
-            </div>
-
-            {/* Badge mode */}
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-purple-600/80 backdrop-blur-sm border border-purple-400/40 text-white text-[11px] font-semibold select-none">
-              <Tv2 className="w-3 h-3" />
-              MODE OBS/TT
-            </div>
-          </div>
-
-          {/* Tombol keluar */}
-          <button
-            onClick={() => onSetStreamMode(false)}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/70 hover:bg-black/90 text-white/80 hover:text-white text-xs font-medium backdrop-blur-sm border border-white/20 transition-all"
-          >
-            <X className="w-3.5 h-3.5" />
-            Keluar Mode (ESC / F10)
-          </button>
-
-          {/* Nav buttons */}
-          {adbReady && (
-            <div className="flex gap-1.5">
-              <button onClick={() => sendNavKey(4)} title="Back" className="p-1.5 rounded-lg bg-black/60 hover:bg-black/80 text-white/70 hover:text-white border border-white/15 backdrop-blur-sm transition-all">
-                <ArrowLeft className="w-3.5 h-3.5" />
-              </button>
-              <button onClick={() => sendNavKey(3)} title="Home" className="p-1.5 rounded-lg bg-black/60 hover:bg-black/80 text-white/70 hover:text-white border border-white/15 backdrop-blur-sm transition-all">
-                <Home className="w-3.5 h-3.5" />
-              </button>
-              <button onClick={() => sendNavKey(187)} title="Recents" className="p-1.5 rounded-lg bg-black/60 hover:bg-black/80 text-white/70 hover:text-white border border-white/15 backdrop-blur-sm transition-all">
-                <Layers className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Recording indicator */}
-        {isRecording && (
-          <div className="absolute top-3 left-3 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-red-600/80 backdrop-blur-sm border border-red-400/40 text-white text-xs font-semibold">
-            <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
-            REC {fmt(recSeconds)}
-          </div>
-        )}
-
-        {/* Status overlay */}
-        {status !== 'live' && (
-          <div className="absolute inset-0 bg-black/90 flex flex-col items-center justify-center gap-3">
-            <p className="text-sm text-white font-medium">{statusText}</p>
-            {status === 'error' && (
-              <button
-                onClick={connectWebSocket}
-                className="flex items-center gap-1.5 px-4 py-2 bg-blue-600 text-white text-xs font-medium rounded-lg hover:bg-blue-700 transition-colors"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Coba Hubungkan Lagi
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  // ── Normal layout ──────────────────────────────────────────────────────────
   return (
-    <div className={`flex flex-col h-full ${isFullScreen ? 'bg-black' : 'bg-brand-navy text-[#E2F8F5]'}`}>
-      {/* ── Top Info Bar (hidden in fullscreen) ── */}
-      {!isFullScreen && (
-        <div className="flex items-center justify-between px-5 py-2.5 bg-brand-navy-light border-b border-brand-navy-border shrink-0">
-          <div className="flex items-center gap-2.5">
-            <span className={`w-2 h-2 rounded-full ${status === 'live' ? 'bg-brand-light animate-pulse' : status === 'connecting' ? 'bg-yellow-400 animate-pulse' : 'bg-red-500'}`}></span>
-            <span className="text-sm font-medium text-[#E2F8F5]">{session.deviceName}</span>
-            <span className="text-xs text-[#94B8C4] flex items-center gap-1">
-              {session.connectionType === 'USB' ? <Usb className="w-3 h-3 text-brand-cyan" /> : <Wifi className="w-3 h-3 text-brand-cyan" />}
-              {session.connectionType}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-4 text-xs font-medium">
-            <span className={`flex items-center gap-1 ${latencyColor}`}>
-              <Clock className="w-3.5 h-3.5" />
-              {latency} ms
-            </span>
-            <span className="text-brand-cyan/80">{fps} FPS</span>
-            {isRecording && (
-              <span className="flex items-center gap-1 text-red-400 font-semibold">
-                <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse"></span>
-                REC {fmt(recSeconds)}
-              </span>
-            )}
-          </div>
+    <div className={`flex flex-col h-full ${hideChrome ? 'bg-black' : 'bg-brand-navy text-[#E2F8F5]'}`}>
+      <header className={`${hideChrome ? 'hidden' : 'flex'} items-center justify-between px-5 py-2.5 bg-brand-navy-light border-b border-brand-navy-border shrink-0`}>
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className={`w-2 h-2 rounded-full shrink-0 ${status === 'live' ? 'bg-brand-light animate-pulse' : status === 'error' ? 'bg-red-500' : 'bg-yellow-400'}`} />
+          <span className="text-sm font-medium truncate">{deviceName}</span>
+          <span className="text-xs text-[#94B8C4] flex items-center gap-1 shrink-0">{session.platform === 'ios' ? <Apple className="w-3 h-3" /> : session.connectionType === 'USB' ? <Usb className="w-3 h-3" /> : <Wifi className="w-3 h-3" />}{session.platform === 'ios' ? 'AirPlay' : session.connectionType}</span>
         </div>
-      )}
-
-      {/* ── Main Area ── */}
+        <div className="flex items-center gap-4 text-xs"><span className="text-brand-cyan">{fps} FPS</span>{recording.isRecording && <span className="text-red-400 font-semibold">● REC {time}</span>}</div>
+      </header>
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        <div
-          ref={containerRef}
-          className={`flex-1 min-w-0 min-h-0 overflow-hidden flex items-center justify-center relative ${isFullScreen ? 'p-0 bg-black' : 'p-3 bg-brand-navy'}`}
-        >
-          {/* Floating exit fullscreen button */}
-          {isFullScreen && (
-            <button
-              onClick={onToggleFullScreen}
-              className="absolute top-3 right-3 z-30 flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-black/60 hover:bg-black/80 text-white/80 hover:text-white text-xs font-medium backdrop-blur-sm border border-white/15 transition-all"
-            >
-              <Minimize2 className="w-3.5 h-3.5" />
-              Keluar Fullscreen (ESC)
-            </button>
-          )}
-
-          {/* Container preview */}
-          <div
-            className={`relative flex items-center justify-center bg-black overflow-hidden ${
-              isFullScreen
-                ? ''
-                : 'rounded-2xl shadow-2xl shadow-black/50 border-2 border-brand-navy-border'
-            }`}
-            style={{
-              width: `${displayWidth}px`,
-              height: `${displayHeight}px`,
-            }}
-          >
-            <canvas
-              ref={canvasRef}
-              width={canvasSize.width}
-              height={canvasSize.height}
-              onMouseDown={handleCanvasMouseDown}
-              onMouseUp={handleCanvasMouseUp}
-              onWheel={handleCanvasWheel}
-              style={{
-                width: '100%',
-                height: '100%',
-                display: 'block',
-                cursor: isControlEnabled && adbReady && !isAnnotating ? 'pointer' : 'default',
-              }}
-            />
-
-            {/* Tap ripple feedback */}
-            {tapRipple && (
-              <div
-                className="absolute w-6 h-6 -ml-3 -mt-3 rounded-full bg-brand-light/50 border-2 border-brand-cyan pointer-events-none animate-ping"
-                style={{ left: tapRipple.x, top: tapRipple.y }}
-              />
-            )}
-
-            {/* Toast unlock audio */}
-            {status === 'live' && !audioUnlocked && !isMuted && (
-              <div
-                className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-2 rounded-full bg-brand-navy/90 backdrop-blur-sm border border-brand/40 text-[#E2F8F5] text-xs font-medium cursor-pointer select-none"
-                onClick={unlockAudio}
-              >
-                <Volume2 className="w-3.5 h-3.5 text-brand-light animate-pulse" />
-                Klik layar untuk aktifkan suara
-              </div>
-            )}
-
-            {status !== 'live' && (
-              <div className="absolute inset-0 bg-brand-navy/95 flex flex-col items-center justify-center p-6 text-center gap-3">
-                <p className="text-sm text-[#E2F8F5] font-medium">{statusText}</p>
-                {status === 'error' && (
-                  <button
-                    onClick={connectWebSocket}
-                    className="flex items-center gap-1.5 px-4 py-2 bg-brand text-brand-navy text-xs font-semibold rounded-lg hover:bg-brand-light transition-colors"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Coba Hubungkan Lagi
-                  </button>
-                )}
-              </div>
-            )}
-
-            {isAnnotating && (
-              <div className="absolute inset-0 cursor-crosshair bg-brand/5 border-2 border-dashed border-brand-light pointer-events-none">
-                <div className="absolute top-2 left-1/2 -translate-x-1/2 bg-brand text-brand-navy text-xs px-3 py-1 rounded-full font-semibold">
-                  Mode Anotasi Aktif
-                </div>
-              </div>
-            )}
+        <div ref={containerRef} onMouseEnter={() => setHoverControls(true)} onMouseLeave={() => setHoverControls(false)} className={`flex-1 min-w-0 min-h-0 flex items-center justify-center overflow-hidden relative ${hideChrome ? 'bg-black' : 'p-3'}`}>
+          {/* This canvas stays at one React position, including fullscreen and OBS mode. */}
+          <div className={`relative bg-black overflow-hidden ${hideChrome ? '' : 'rounded-2xl border-2 border-brand-navy-border shadow-2xl'}`} style={{ width: displayWidth, height: displayHeight }}>
+            <canvas ref={canvasRef} tabIndex={0} className="outline-none" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { dragRef.current = null; activeStrokeRef.current = null; }} onWheel={onWheel} aria-label={`Layar ${deviceName}`} style={{ width: '100%', height: '100%', display: 'block', touchAction: 'none', cursor: isAnnotating ? 'crosshair' : controlAvailable && adbReady && isControlEnabled ? 'pointer' : 'default' }} />
+            {tapRipple && <div className="absolute w-6 h-6 -ml-3 -mt-3 rounded-full bg-brand-light/50 border-2 border-white pointer-events-none animate-ping" style={{ left: `${tapRipple.x}%`, top: `${tapRipple.y}%` }} />}
+            {status === 'live' && !audioUnlocked && !isMuted && !session.isDemo && <button onClick={() => void unlockAudio()} className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-2 rounded-full bg-brand-navy/90 border border-brand/40 text-xs whitespace-nowrap"><Volume2 className="w-4 h-4 text-brand-light" />Klik untuk aktifkan suara</button>}
+            {status !== 'live' && <div className="absolute inset-0 bg-brand-navy/95 flex flex-col items-center justify-center gap-3 p-6 text-center" role="status">
+              {status !== 'error' && <Loader2 className="w-6 h-6 text-brand-light animate-spin" />}<p className="text-sm text-[#E2F8F5]">{statusText}</p>
+              {status === 'error' && <button onClick={() => session.platform === 'ios' ? void disconnect() : setRetry(value => value + 1)} disabled={disconnecting || recording.isSaving} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-brand text-brand-navy text-xs font-semibold disabled:opacity-50"><RefreshCw className="w-4 h-4" />{session.platform === 'ios' ? 'Kembali ke Koneksi iPhone' : 'Hubungkan Lagi'}</button>}
+            </div>}
+            {isAnnotating && <div className="absolute top-2 left-1/2 -translate-x-1/2 rounded-full px-3 py-1 bg-brand text-brand-navy text-xs pointer-events-none">Mode coret</div>}
           </div>
+          {hideChrome && <div className={`absolute top-3 right-3 flex items-center gap-2 transition-opacity ${!isStreamMode || hoverControls ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}>
+            {isStreamMode && <div className="app-drag p-2 bg-black/70 border border-white/20 rounded-lg text-white cursor-move" title="Geser jendela"><Move className="w-4 h-4" /></div>}
+            <button onClick={() => isStreamMode ? onSetStreamMode(false) : onToggleFullScreen()} className="flex items-center gap-2 px-3 py-2 rounded-lg bg-black/70 border border-white/20 text-white text-xs"><X className="w-4 h-4" />Keluar (Esc)</button>
+          </div>}
+          {hideChrome && recording.isRecording && <div className="absolute top-3 left-3 rounded-full bg-red-600/85 px-3 py-1 text-white text-xs font-semibold">● REC {time}</div>}
+          {hideChrome && message && <div role="alert" className="absolute bottom-3 left-3 right-3 p-3 rounded-lg bg-black/90 border border-amber-400/40 text-sm text-amber-200">{message}</div>}
         </div>
-
-        {/* ── Right Controls Panel (hidden in fullscreen) ── */}
-        {!isFullScreen && (
-          <aside className="w-52 border-l border-brand-navy-border bg-brand-navy-light flex flex-col p-4 gap-2.5 shrink-0">
-            <p className="text-xs font-semibold text-brand-cyan/70 uppercase tracking-wider">Kontrol</p>
-
-            <button
-              onClick={onToggleFullScreen}
-              className="flex items-center gap-2.5 w-full px-3 py-2.5 rounded-xl text-sm font-medium text-brand-cyan bg-brand/15 border border-brand/30 hover:bg-brand/25 transition-all"
-            >
-              <Maximize2 className="w-4 h-4" />
-              Layar Penuh
-            </button>
-
-            {/* ── Mode OBS / TikTok Studio ── */}
-            <button
-              onClick={() => onSetStreamMode(true)}
-              title="Jendela bersih tanpa bingkai untuk Window Capture di OBS / TikTok Studio (F10)"
-              className="flex items-center gap-2.5 w-full px-3 py-2.5 rounded-xl text-sm font-medium text-purple-300 bg-purple-500/15 border border-purple-500/30 hover:bg-purple-500/25 transition-all"
-            >
-              <Tv2 className="w-4 h-4" />
-              Mode OBS / TT Studio
-            </button>
-
-            <button
-              onClick={toggleRecord}
-              className={`flex items-center gap-2.5 w-full px-3 py-2.5 rounded-xl text-sm font-medium transition-all border ${
-                isRecording
-                  ? 'bg-red-500/15 border-red-500/40 text-red-300'
-                  : 'bg-brand-navy border-brand-navy-border text-[#E2F8F5] hover:border-brand-light/50'
-              }`}
-            >
-              {isRecording ? (
-                <><Square className="w-4 h-4 fill-red-500 text-red-500" /> Stop Rekam</>
-              ) : (
-                <><Circle className="w-4 h-4 text-red-400" /> Mulai Rekam</>
-              )}
-            </button>
-
-            <button
-              onClick={takeScreenshot}
-              className="flex items-center gap-2.5 w-full px-3 py-2.5 rounded-xl text-sm font-medium bg-brand-navy text-[#E2F8F5] border border-brand-navy-border hover:border-brand-light/50 transition-all"
-            >
-              <Camera className="w-4 h-4 text-brand-cyan" />
-              Screenshot
-            </button>
-
-            <button
-              onClick={() => setOrientation(o => o === 'portrait' ? 'landscape' : 'portrait')}
-              className="flex items-center gap-2.5 w-full px-3 py-2.5 rounded-xl text-sm font-medium bg-brand-navy text-[#E2F8F5] border border-brand-navy-border hover:border-brand-light/50 transition-all"
-            >
-              <RotateCw className="w-4 h-4 text-brand-cyan" />
-              Putar Layar
-            </button>
-
-            <button
-              onClick={() => setIsAnnotating(a => !a)}
-              className={`flex items-center gap-2.5 w-full px-3 py-2.5 rounded-xl text-sm font-medium transition-all border ${
-                isAnnotating
-                  ? 'bg-brand/20 border-brand-light text-brand-cyan'
-                  : 'bg-brand-navy border-brand-navy-border text-[#E2F8F5] hover:border-brand-light/50'
-              }`}
-            >
-              <PenTool className="w-4 h-4" />
-              {isAnnotating ? 'Selesai Coret' : 'Coret Layar'}
-            </button>
-
-            <button
-              onClick={() => setIsMuted(m => !m)}
-              className={`flex items-center gap-2.5 w-full px-3 py-2.5 rounded-xl text-sm font-medium transition-all border ${
-                isMuted
-                  ? 'bg-orange-500/15 border-orange-500/30 text-orange-300'
-                  : 'bg-brand-navy border-brand-navy-border text-[#E2F8F5] hover:border-brand-light/50'
-              }`}
-            >
-              {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-brand-light" />}
-              {isMuted ? 'Suara Mati' : 'Suara Nyala'}
-            </button>
-
-            <button
-              onClick={() => setIsControlEnabled(c => !c)}
-              className={`flex items-center gap-2.5 w-full px-3 py-2.5 rounded-xl text-sm font-medium transition-all border ${
-                isControlEnabled && adbReady
-                  ? 'bg-brand/20 border-brand-light/50 text-brand-light'
-                  : 'bg-brand-navy border-brand-navy-border text-[#E2F8F5] hover:border-brand-light/50'
-              }`}
-              title={adbReady ? 'Klik, geser, scroll, & ketik di layar HP dari PC' : 'Colok kabel USB + USB Debugging untuk kontrol'}
-            >
-              <MousePointerClick className="w-4 h-4" />
-              {isControlEnabled ? (adbReady ? 'Kontrol PC: Aktif' : 'Kontrol: USB Off') : 'Kontrol PC: Mati'}
-            </button>
-
-            {/* Navigasi Android (Back / Home / Recent) */}
-            <div className="pt-1">
-              <p className="text-[11px] font-semibold text-brand-cyan/70 uppercase tracking-wider mb-1.5">Navigasi HP</p>
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  onClick={() => sendNavKey(4)}
-                  disabled={!adbReady || session.isDemo}
-                  title="Kembali (Back)"
-                  className="flex items-center justify-center py-2 rounded-xl bg-brand-navy border border-brand-navy-border text-brand-cyan hover:border-brand-light hover:text-[#E2F8F5] disabled:opacity-40 transition-all"
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => sendNavKey(3)}
-                  disabled={!adbReady || session.isDemo}
-                  title="Beranda (Home)"
-                  className="flex items-center justify-center py-2 rounded-xl bg-brand-navy border border-brand-navy-border text-brand-cyan hover:border-brand-light hover:text-[#E2F8F5] disabled:opacity-40 transition-all"
-                >
-                  <Home className="w-4 h-4" />
-                </button>
-                <button
-                  onClick={() => sendNavKey(187)}
-                  disabled={!adbReady || session.isDemo}
-                  title="Recent Apps"
-                  className="flex items-center justify-center py-2 rounded-xl bg-brand-navy border border-brand-navy-border text-brand-cyan hover:border-brand-light hover:text-[#E2F8F5] disabled:opacity-40 transition-all"
-                >
-                  <Layers className="w-4 h-4" />
-                </button>
-              </div>
+        <aside className={`${hideChrome ? 'hidden' : 'flex'} w-56 flex-col gap-2.5 p-4 border-l border-brand-navy-border bg-brand-navy-light shrink-0 overflow-y-auto`}>
+          <p className="text-xs uppercase tracking-wider font-semibold text-brand-cyan/70">Kontrol</p>
+          <button onClick={onToggleFullScreen} className={buttonClass}><Maximize2 className="w-4 h-4 text-brand-cyan" />Layar Penuh</button>
+          <button onClick={() => onSetStreamMode(true)} className={buttonClass} title="Jendela bersih untuk Window Capture di OBS / TikTok Studio (F10)"><Tv2 className="w-4 h-4 text-purple-300" />Mode OBS / TT Studio</button>
+          <button onClick={() => void recording.toggle()} disabled={recording.isSaving || (!recording.isRecording && !recording.hasPendingRecording && status !== 'live')} className={buttonClass}>
+            {recording.isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : recording.isRecording ? <Square className="w-4 h-4 text-red-400" /> : recording.hasPendingRecording ? <Save className="w-4 h-4 text-brand-light" /> : <Circle className="w-4 h-4 text-red-400" />}
+            {recording.isSaving ? 'Menyimpan...' : recording.isRecording ? 'Stop & Simpan' : recording.hasPendingRecording ? 'Simpan Rekaman' : 'Mulai Rekam'}
+          </button>
+          <button onClick={takeScreenshot} disabled={status !== 'live'} className={buttonClass}><Camera className="w-4 h-4 text-brand-cyan" />Screenshot</button>
+          <button onClick={() => { const next = (rotationRef.current + 90) % 360; rotationRef.current = next; setRotation(next); strokesRef.current = []; redrawLastFrame(); }} disabled={status !== 'live'} className={buttonClass}><RotateCw className="w-4 h-4 text-brand-cyan" />Putar Tampilan</button>
+          <button onClick={() => { setIsAnnotating(value => !value); activeStrokeRef.current = null; dragRef.current = null; }} disabled={status !== 'live'} className={`${buttonClass} ${isAnnotating ? 'text-brand-light' : ''}`}><PenTool className="w-4 h-4" />{isAnnotating ? 'Selesai Coret' : 'Coret Layar'}</button>
+          {isAnnotating && <button onClick={() => { strokesRef.current = []; activeStrokeRef.current = null; redrawLastFrame(); }} className={buttonClass}><Trash2 className="w-4 h-4" />Hapus Coretan</button>}
+          <button onClick={() => { setIsMuted(value => !value); void unlockAudio(); }} className={buttonClass}>{isMuted ? <VolumeX className="w-4 h-4 text-orange-300" /> : <Volume2 className="w-4 h-4 text-brand-light" />}{isMuted ? 'Suara PC: Mati' : 'Suara PC: Nyala'}</button>
+          {session.platform === 'ios' && <p className="text-xs text-[#94B8C4] px-1">Gunakan iPhone untuk mengetuk, mengetik, dan membuka aplikasi.</p>}
+          {controlAvailable && <>
+            <button onClick={() => setIsControlEnabled(value => !value)} className={buttonClass}><MousePointerClick className="w-4 h-4" />{!adbReady ? 'Kontrol: USB Off' : isControlEnabled ? 'Kontrol PC: Aktif' : 'Kontrol PC: Mati'}</button>
+            <div className="grid grid-cols-3 gap-1.5">
+              {([[4, 'Kembali', ArrowLeft], [3, 'Beranda', Home], [187, 'Aplikasi terbaru', Layers]] as const).map(([keyCode, label, Icon]) => <button key={keyCode} onClick={() => sendInput({ type: 'key', keyCode })} disabled={!adbReady || !isControlEnabled || status !== 'live'} title={label} aria-label={label} className="flex justify-center py-2 rounded-lg border border-brand-navy-border text-brand-cyan hover:border-brand-light disabled:opacity-40"><Icon className="w-4 h-4" /></button>)}
             </div>
-
-            <div className="mt-auto border-t border-brand-navy-border pt-3">
-              <button
-                onClick={onDisconnect}
-                className="flex items-center gap-2.5 w-full px-3 py-2.5 rounded-xl text-sm font-medium text-red-400 hover:bg-red-500/15 border border-transparent hover:border-red-500/30 transition-all"
-              >
-                <Power className="w-4 h-4" />
-                Putuskan Koneksi
-              </button>
-            </div>
-          </aside>
-        )}
+          </>}
+          {message && <p role="alert" className="text-xs text-amber-200 p-2 rounded-lg bg-amber-500/10 border border-amber-500/25">{message}</p>}
+          <button onClick={() => void disconnect()} disabled={disconnecting || recording.isSaving} className={`${buttonClass} mt-auto text-red-400`}><Power className="w-4 h-4" />{disconnecting ? 'Menyelesaikan...' : 'Putuskan Koneksi'}</button>
+        </aside>
       </div>
     </div>
   );
-};
+});

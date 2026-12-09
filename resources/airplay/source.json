@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "engine": "UxPlay",
+  "upstreamRepository": "https://github.com/FDH2/UxPlay.git",
+  "upstreamSha": "3af5c2367ee966968195a76e4494d4a540ec00ed",
+  "upstreamVersion": "1.74-experimental",
+  "license": "GPL-3.0-or-later",
+  "customFFmpeg": {
+    "version": "9.1",
+    "license": "LGPL-2.1-or-later",
+    "sourceUrl": "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz",
+    "sourceSha256": "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433",
+    "sourceArchive": "sources/FFmpeg-9.1.tar.xz",
+    "libraries": {
+      "avcodec": 63,
+      "avformat": 63,
+      "avfilter": 12,
+      "avutil": 61,
+      "swresample": 7,
+      "swscale": 10
+    },
+    "configure": [
+      "--target-os=mingw32",
+      "--arch=x86_64",
+      "--enable-shared",
+      "--disable-static",
+      "--disable-programs",
+      "--disable-doc",
+      "--disable-debug",
+      "--disable-autodetect",
+      "--disable-iconv",
+      "--disable-network",
+      "--disable-everything",
+      "--disable-avdevice",
+      "--disable-x86asm",
+      "--enable-avcodec",
+      "--enable-avformat",
+      "--enable-avfilter",
+      "--enable-avutil",
+      "--enable-swresample",
+      "--enable-swscale",
+      "--enable-decoder=aac,alac,h264",
+      "--enable-parser=aac,h264"
+    ]
+  },
+  "platform": "win32",
+  "arch": "x64",
+  "executable": "bin/uxplay.exe",
+  "gstreamer": {
+    "pluginPath": "lib/gstreamer-1.0",
+    "pluginScanner": "libexec/gstreamer-1.0/gst-plugin-scanner.exe"
+  },
+  "video": { "codec": "h264", "rtpClockRate": 90000, "payloadType": 96 },
+  "audio": { "format": "S16BE", "sampleRate": 44100, "channels": 2, "payloadType": 97 }
+}

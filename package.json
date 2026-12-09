@@ -1,10 +1,11 @@
 {
   "name": "mirror-euy",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Pixel-Perfect Phone-to-PC Mirroring & Streaming Receiver",
   "main": "electron/main.cjs",
   "scripts": {
+    "test": "node --test",
     "dev:vite": "vite",
     "dev:electron": "wait-on tcp:5173 && node start-electron.cjs",
     "dev": "concurrently -k \"npm run dev:vite\" \"npm run dev:electron\"",
@@ -28,15 +29,28 @@
     "asarUnpack": [
       "node_modules/ffmpeg-static/**/*"
     ],
+    "extraResources": [
+      {
+        "from": "resources/airplay/win32-x64",
+        "to": "airplay/win32-x64",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
     "win": {
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         },
         {
           "target": "portable",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ],
       "icon": "public/icon.ico"
@@ -56,7 +70,8 @@
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "tailwind-merge": "^2.5.4",
-    "tinyh264": "^0.0.7"
+    "tinyh264": "^0.0.7",
+    "ws": "8.23.1"
   },
   "devDependencies": {
     "@types/node": "^22.8.4",
@@ -67,6 +82,7 @@
     "concurrently": "^9.0.1",
     "cross-env": "^7.0.3",
     "electron": "^33.2.0",
+    "electron-builder": "26.18.0",
     "postcss": "^8.4.47",
     "tailwindcss": "^3.4.14",
     "typescript": "^5.6.3",

@@ -4,13 +4,20 @@ const fs = require('fs');
 const os = require('os');
 const net = require('net');
 const { exec, execFile } = require('child_process');
+const { AirplayReceiver } = require('./airplay-receiver.cjs');
 
 let mainWindow = null;
 let powerSaveId = null;
+let airplayReceiver = null;
+let airplayShutdownComplete = false;
+let rendererHandlesClose = false;
+let windowCloseApproved = false;
 
 const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
 
 function createWindow() {
+  rendererHandlesClose = false;
+  windowCloseApproved = false;
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 820,
@@ -46,8 +53,20 @@ function createWindow() {
     mainWindow.show();
   });
 
+  // Give the recorder time to finish and save before Alt+F4 or an OS close.
+  // If the renderer has not loaded (or has crashed), the window can still close.
+  mainWindow.webContents.on('did-start-loading', () => { rendererHandlesClose = false; });
+  mainWindow.webContents.on('render-process-gone', () => { rendererHandlesClose = false; });
+  mainWindow.on('close', (event) => {
+    if (!windowCloseApproved && rendererHandlesClose) {
+      event.preventDefault();
+      mainWindow.webContents.send('window:close-requested');
+    }
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
+    void airplayReceiver?.stop();
     if (powerSaveId !== null && powerSaveBlocker.isStarted(powerSaveId)) {
       powerSaveBlocker.stop(powerSaveId);
     }
@@ -69,8 +88,15 @@ ipcMain.on('window:maximize', () => {
   }
 });
 
-ipcMain.on('window:close', () => {
-  if (mainWindow) mainWindow.close();
+ipcMain.on('window:close-handler-ready', (event, ready) => {
+  if (event.sender === mainWindow?.webContents) rendererHandlesClose = ready === true;
+});
+
+ipcMain.on('window:close', (event) => {
+  if (event.sender === mainWindow?.webContents) {
+    windowCloseApproved = true;
+    mainWindow.close();
+  }
 });
 
 ipcMain.handle('window:toggle-always-on-top', (event, enable) => {
@@ -171,7 +197,7 @@ function getAdbCommand() {
   return bin === 'adb' ? 'adb' : `"${bin}"`;
 }
 
-let cachedScreenSize = null; // { shortEdge, longEdge }
+const cachedScreenSizes = new Map(); // Bound to the exact ADB device.
 
 function runAdbShell(args, serial) {
   const adbBin = getAdbBinary();
@@ -188,15 +214,16 @@ function runAdbShell(args, serial) {
 }
 
 async function getPhoneScreenSize(serial) {
-  if (cachedScreenSize) return cachedScreenSize;
+  if (serial && cachedScreenSizes.has(serial)) return cachedScreenSizes.get(serial);
   const res = await runAdbShell(['wm', 'size'], serial);
   if (res.success && res.stdout) {
     const match = res.stdout.match(/Override size:\s*(\d+)x(\d+)/i) || res.stdout.match(/Physical size:\s*(\d+)x(\d+)/i);
     if (match) {
       const w = parseInt(match[1], 10);
       const h = parseInt(match[2], 10);
-      cachedScreenSize = { shortEdge: Math.min(w, h), longEdge: Math.max(w, h) };
-      return cachedScreenSize;
+      const size = { shortEdge: Math.min(w, h), longEdge: Math.max(w, h) };
+      if (serial) cachedScreenSizes.set(serial, size);
+      return size;
     }
   }
   return { shortEdge: 1080, longEdge: 2400 };
@@ -234,10 +261,11 @@ ipcMain.handle('device:detect-usb', async () => {
 
 // Forward TCP port 8888 over USB ADB so PC can connect to ws://127.0.0.1:8888
 ipcMain.handle('device:adb-forward', async (event, serial) => {
-  const adb = getAdbCommand();
+  if (!validAdbSerial(serial)) return { success: false, error: 'Pilih perangkat Android terlebih dahulu.' };
+  const adb = getAdbBinary();
   return new Promise((resolve) => {
-    const cmd = serial ? `${adb} -s "${serial}" forward tcp:8888 tcp:8888` : `${adb} forward tcp:8888 tcp:8888`;
-    exec(cmd, (error, stdout, stderr) => {
+    cachedScreenSizes.delete(serial);
+    execFile(adb, ['-s', serial, 'forward', 'tcp:8888', 'tcp:8888'], { timeout: 5000 }, (error, stdout, stderr) => {
       if (error) {
         resolve({ success: false, error: stderr || error.message });
       } else {
@@ -317,17 +345,21 @@ ipcMain.handle('device:detect-wifi', async () => {
 });
 
 // Check if ADB control is available & fetch physical screen size
+function validAdbSerial(serial) {
+  return typeof serial === 'string' && serial.length > 0 && serial.length <= 256 && !/[\x00-\x20\x7f]/.test(serial);
+}
+
 ipcMain.handle('control:status', async (event, serial) => {
+  if (!validAdbSerial(serial)) return { ready: false };
   const adbBin = getAdbBinary();
   const hasDevice = await new Promise((resolve) => {
-    execFile(adbBin, ['devices'], { timeout: 3000 }, (err, stdout) => {
+    execFile(adbBin, ['-s', serial, 'get-state'], { timeout: 3000 }, (err, stdout) => {
       if (err || !stdout) return resolve(false);
-      const lines = stdout.split('\n').filter(l => l.trim() && !l.includes('List of devices'));
-      resolve(lines.some(l => /\s+device\b/.test(l)));
+      resolve(stdout.trim() === 'device');
     });
   });
   if (!hasDevice) {
-    cachedScreenSize = null;
+    cachedScreenSizes.delete(serial);
     return { ready: false };
   }
   const size = await getPhoneScreenSize(serial);
@@ -337,7 +369,7 @@ ipcMain.handle('control:status', async (event, serial) => {
 // Send touch / swipe / key / text input to Android via ADB
 ipcMain.handle('control:input', async (event, payload) => {
   const { type, serial, isLandscape } = payload || {};
-  if (!type) return { success: false };
+  if (!type || !validAdbSerial(serial)) return { success: false, error: 'Kontrol memerlukan perangkat Android yang dipilih.' };
 
   if (type === 'key') {
     const code = parseInt(payload.keyCode, 10);
@@ -447,12 +479,48 @@ ipcMain.handle('recording:save', async (event, { defaultName, buffer, convertToM
   return { success: false, canceled: true };
 });
 
+function getAirplayStatus() {
+  return airplayReceiver?.getState() || {
+    available: false, status: 'stopped', receiverName: 'Mirror Euy', pairingCode: null,
+    wsUrl: null, deviceName: null, error: null,
+  };
+}
+
+ipcMain.handle('airplay:status', () => getAirplayStatus());
+ipcMain.handle('airplay:start', async (event) => {
+  if (event.sender !== mainWindow?.webContents) throw new Error('Jendela tidak diizinkan.');
+  return airplayReceiver ? airplayReceiver.start() : getAirplayStatus();
+});
+ipcMain.handle('airplay:stop', async (event) => {
+  if (event.sender !== mainWindow?.webContents) throw new Error('Jendela tidak diizinkan.');
+  return airplayReceiver ? airplayReceiver.stop() : getAirplayStatus();
+});
+
 app.whenReady().then(() => {
+  airplayReceiver = new AirplayReceiver({
+    resourcesPath: app.isPackaged ? process.resourcesPath : path.join(__dirname, '../resources'),
+    stateDirectory: path.join(app.getPath('userData'), 'airplay'),
+    receiverName: `Mirror Euy (${os.hostname().slice(0, 40)})`,
+    onState: (state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('airplay:status-changed', state);
+    },
+  });
   createWindow();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+});
+
+app.on('before-quit', (event) => {
+  if (mainWindow && !mainWindow.isDestroyed() && rendererHandlesClose && !windowCloseApproved) {
+    event.preventDefault();
+    mainWindow.close();
+    return;
+  }
+  if (airplayShutdownComplete || !airplayReceiver) return;
+  event.preventDefault();
+  void airplayReceiver.stop().finally(() => { airplayShutdownComplete = true; app.quit(); });
 });
 
 app.on('window-all-closed', () => {

@@ -1,85 +1,73 @@
-# ⚡ Mirror Euy - Ultra Low-Latency Stream Receiver
+# Mirror Euy
 
-> *"Pixel-Perfect Streaming, Zero Latency Illusions"*
+Aplikasi Windows untuk menampilkan layar Android dan iPhone/iPad, mendengarkan audio, mengambil screenshot, dan merekam tampilan ke file.
 
-**Mirror Euy** adalah aplikasi desktop receiver screen mirroring smartphone-ke-PC kelas esports dengan latensi sub-50ms yang dirancang khusus untuk mobile live streamers, software educators, dan gamers.
+## Android
 
----
+1. Pasang dan buka aplikasi Android Mirror Euy, lalu pilih **Mulai Mirroring** dan izinkan perekaman layar.
+2. Di PC, pilih **Android**.
+3. Gunakan WiFi/LAN yang sama dan pilih perangkat atau masukkan IP yang tampil di HP. Untuk USB, aktifkan USB Debugging dan pilih perangkat USB yang sudah diizinkan.
 
-## 🚀 Fitur Utama
+Koneksi USB membutuhkan ADB di PATH atau di `%USERPROFILE%\platform-tools\adb.exe`. Kontrol klik, geser, dan keyboard memakai ADB dan hanya diarahkan ke identitas perangkat Android yang dipilih. Koneksi WiFi tanpa identitas ADB tidak mengaktifkan kontrol perangkat lain.
 
-1. **Wire-Grade Low Latency (<50ms)**
-   - Akselerasi hardware USB 3.0 & WiFi 6.
-   - Real-time telemetry: Latency (ms), Jitter, Bitrate (Mbps), Dropped frames, dan FPS counter (30 / 60 / 90 FPS).
+## iPhone / iPad — AirPlay
 
-2. **Auto Hybrid USB/WiFi Failover**
-   - Transisi otomatis tanpa blackout bila koneksi USB terlepas atau packet loss WiFi > 5%.
+Gunakan installer Windows x64 yang dibangun dengan dukungan iPhone. Penerima AirPlay dan komponen media ikut disertakan; tidak perlu memasang aplikasi tambahan di iPhone atau Apple Bonjour.
 
-3. **Lossless Codec Toggle**
-   - Mendukung switch cepat antara **HEVC (H.265)** untuk efisiensi tinggi, **PNG Lossless** untuk kualitas pixel-perfect pada teks/UI, dan **H.264 High Profile**.
+1. Hubungkan iPhone/iPad dan PC ke jaringan lokal yang sama.
+2. Di Mirror Euy PC, pilih **iPhone · AirPlay**, lalu tekan **Aktifkan AirPlay**.
+3. Buka **Control Center → Screen Mirroring / Pencerminan Layar** di iPhone.
+4. Pilih nama **Mirror Euy** yang ditampilkan aplikasi PC dan masukkan kode koneksinya jika diminta.
+5. Layar iPhone tampil di halaman mirroring Mirror Euy. Untuk berhenti, putuskan koneksi di PC atau pilih **Stop Mirroring** di iPhone.
 
-4. **Streamer HUD & OBS Auto Scene Switcher**
-   - Integrasi OBS Websockets (port 4455) dengan penggantian scene otomatis saat game dibuka.
-   - Twitch / YouTube live comment overlay & alert notifikasi langsung di sudut layar.
+Jika Windows meminta izin jaringan untuk penerima, izinkan pada jaringan privat yang digunakan. Jaringan tamu, isolasi antarperangkat, atau pemblokiran multicast dapat mencegah penemuan perangkat. PC boleh memakai Ethernet selama dapat berkomunikasi dengan iPhone pada jaringan lokal yang sama.
 
-5. **Live Annotation & Real-Time Collaboration**
-   - Menggambar coretan, garis panah, dan highlight langsung di atas layar mirroring.
-   - Sesi kolaborasi multi-user hingga 5 peserta dengan kontrol izin co-host.
+Dukungan iPhone ini mencakup tampilan layar dan audio melalui AirPlay/WiFi. Kontrol sentuh/keyboard PC dan USB ADB berlaku untuk Android. Konten yang dilindungi aplikasi/DRM tidak dijamin dapat ditampilkan. Kompatibilitas dan latensi harus diuji dengan iPhone, versi iOS, serta jaringan yang digunakan; build berhasil bukan bukti pengujian perangkat fisik.
 
-6. **One-Click Recording Bundling**
-   - Rekam layar smartphone dan audio tersinkronisasi dalam satu klik dengan ekspor format video.
+Penerima memakai executable UxPlay terpisah yang dipatok ke commit tertentu. Source, lisensi, dan instruksi build komponennya disertakan dalam paket; lihat [komponen AirPlay](resources/airplay/README.md).
 
----
+## Fitur halaman mirroring
 
-## 🛠️ Tech Stack
+- Video dan audio, dengan tombol mute serta izin pemutaran audio dari klik pengguna.
+- Screenshot PNG dan perekaman tampilan beserta audio.
+- Fullscreen (**F11**) dan tampilan bersih untuk Window Capture di OBS/TikTok Studio (**F10**).
+- Kontrol perangkat Android melalui ADB yang dipilih.
+- Mode demo untuk mencoba tampilan tanpa perangkat.
 
-- **Desktop Framework:** Electron 33 (Native window, IPC bridge, Power Save Blocker, ADB USB device detection)
-- **Frontend:** React 18, TypeScript, Vite 5
-- **Styling:** Tailwind CSS (Theme Quantum Black `#0A0A14`, Neon Plasma `#00FFC1`, Stable Blue `#0066FF`, Error Red `#FF2E4D`)
-- **Icons:** Lucide React
+Mode OBS/TikTok menyediakan tampilan untuk Window Capture. Penggantian scene OBS otomatis, overlay chat layanan streaming, kolaborasi multi-pengguna, dan perpindahan USB/WiFi otomatis belum diimplementasikan pada alur aplikasi aktif. Nilai FPS menunjukkan jumlah frame yang ditampilkan, bukan pengukuran latensi ujung ke ujung.
 
----
+## Development
 
-## 💻 Cara Menjalankan
-
-### Mode Development:
 ```bash
-# Masuk ke direktori proyek
-cd D:\project\mirror-euy
-
-# Jalankan Vite + Electron secara bersamaan
+npm ci
 npm run dev
 ```
-Atau cukup klik dua kali file **`run-dev.bat`**.
 
-### Build Produksi:
+Frontend memakai React/TypeScript/Vite; aplikasi PC memakai Electron. Aplikasi pengirim Android berada di `android/`.
+
 ```bash
+npm test
 npm run build
 ```
 
----
+Pada checkout developer, penerima iPhone hanya tersedia setelah runtime native dibuat. Dukungan tidak disimulasikan apabila komponen itu belum ada.
 
-## 📁 Struktur Direktori
+## Build Windows dengan dukungan iPhone
 
+GitHub Actions **Build Mirror Euy Windows EXE** membangun runtime AirPlay melalui MSYS2 UCRT64, menguji RTP/media serta runtime native, lalu membuat installer dan aplikasi portable. Workflow berjalan pada PR dan branch `codex/**`, `feat/**`, `feature/**`, `main`, serta `master`.
+
+Untuk build manual, ikuti [instruksi komponen AirPlay](resources/airplay/README.md), lalu:
+
+```bash
+npm run dist
 ```
-D:\project\mirror-euy\
-├── electron\
-│   ├── main.cjs        # Main process Electron (Window, IPC, USB/ADB detector)
-│   └── preload.cjs     # Context bridge & secure API exposure
-├── src\
-│   ├── components\
-│   │   ├── HeaderBar.tsx           # Cyberpunk titlebar dengan live telemetry & window control
-│   │   ├── ConnectView.tsx         # Layar penemuan perangkat (USB/WiFi radar scan)
-│   │   ├── ReceiverCanvas.tsx      # Canvas interaktif phone screen dengan dynamic feed 60/90fps
-│   │   ├── StreamerHUD.tsx         # Corner HUD meter & chat overlay
-│   │   ├── FloatingControls.tsx    # Bottom floating dock (Record, Codec, OBS, Anotasi)
-│   │   ├── CollaborationModal.tsx  # Modal berbagi sesi kolaborasi (maks. 5 user)
-│   │   └── SettingsModal.tsx       # Konfigurasi OBS, resolusi, failover, & battery saver
-│   ├── types.ts                    # TypeScript definitions
-│   ├── App.tsx                     # State orchestrator & layout utama
-│   └── main.tsx                    # Entry point React
-├── public\
-│   └── logo.svg                    # Brand logo overlapping rhombus
-├── package.json
-└── vite.config.ts
-```
+
+Hasil berada di `release/`. Runtime native beserta source/lisensinya diletakkan di `resources/airplay/win32-x64/` saat build, dan tidak disimpan sebagai binary dalam Git.
+
+Workflow Android menghasilkan APK debug untuk pengujian. Aplikasi PC versi ini memakai nomor versi **1.1.0**.
+
+## Pengujian
+
+Tes otomatis mencakup parser RTP, penggabungan H.264, pemulihan setelah kehilangan paket, konversi audio L16, relay UDP/WebSocket lokal, pairing endpoint, start/stop penerima, dan pembatasan kontrol ADB ke perangkat yang dipilih. Windows CI juga menjalankan decoder H.264 Electron dengan sampel Baseline/Main/High serta memeriksa runtime native yang sudah dipaketkan.
+
+Lihat [rancangan dan verifikasi iPhone](docs/iphone-airplay.md) untuk batas pengujian dan skenario uji perangkat.

@@ -1,10 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { Wifi, Usb, RefreshCw, Smartphone, ChevronRight, Play } from 'lucide-react';
-import { MirrorSession } from '../App';
+import { Wifi, Usb, RefreshCw, Smartphone, ChevronRight, Play, Apple } from 'lucide-react';
+import type { MirrorSession } from '../types/session';
+import { AirplayConnect } from '../components/AirplayConnect';
 import logoImg from '../assets/logo.png';
 
 interface ConnectPageProps {
   onConnect: (session: MirrorSession) => void;
+  initialPlatform?: 'android' | 'ios';
 }
 
 interface UsbDevice {
@@ -24,7 +26,8 @@ interface WifiDevice {
   status: 'ready';
 }
 
-export const ConnectPage: React.FC<ConnectPageProps> = ({ onConnect }) => {
+export const ConnectPage: React.FC<ConnectPageProps> = ({ onConnect, initialPlatform = 'android' }) => {
+  const [platform, setPlatform] = useState<'android' | 'ios'>(initialPlatform);
   const [scanning, setScanning] = useState(false);
   const [method, setMethod] = useState<'wifi' | 'usb'>('wifi');
   const [usbDevices, setUsbDevices] = useState<UsbDevice[]>([]);
@@ -34,7 +37,14 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({ onConnect }) => {
   const [manualIp, setManualIp] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
-  const api = (window as any).electronAPI;
+  const api = window.electronAPI;
+
+  const selectPlatform = (next: 'android' | 'ios') => {
+    if (platform === 'ios' && next === 'android') {
+      void api?.stopAirplay?.().catch(() => setErrorMsg('Penerima AirPlay belum dapat dihentikan.'));
+    }
+    setPlatform(next);
+  };
 
   const scan = async () => {
     setScanning(true);
@@ -63,8 +73,8 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({ onConnect }) => {
   };
 
   useEffect(() => {
-    scan();
-  }, []);
+    if (platform === 'android') void scan();
+  }, [platform]);
 
   const handleConnectUsb = async (dev: UsbDevice) => {
     setErrorMsg('');
@@ -72,23 +82,35 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({ onConnect }) => {
       setErrorMsg('HP belum diizinkan. Cek layar HP dan tekan "Allow USB Debugging".');
       return;
     }
-    if (api?.adbForward) {
+    if (!api?.adbForward) {
+      setErrorMsg('Koneksi USB tersedia di aplikasi Mirror Euy desktop.');
+      return;
+    }
+    try {
       const fwd = await api.adbForward(dev.serial);
       if (!fwd?.success) {
         setErrorMsg(`Gagal forward port ADB: ${fwd?.error || 'Unknown error'}`);
         return;
       }
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : 'Gagal menghubungkan USB.');
+      return;
     }
     onConnect({
+      id: `android-${Date.now()}`,
+      platform: 'android',
       deviceName: dev.name,
       wsUrl: 'ws://127.0.0.1:8888',
       isDemo: false,
       connectionType: 'USB',
+      adbSerial: dev.serial,
     });
   };
 
   const handleConnectWifiDevice = (dev: WifiDevice) => {
     onConnect({
+      id: `android-${Date.now()}`,
+      platform: 'android',
       deviceName: dev.name,
       wsUrl: `ws://${dev.ip}:${dev.port}`,
       isDemo: false,
@@ -103,7 +125,16 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({ onConnect }) => {
       return;
     }
     const url = cleanIp.startsWith('ws://') ? cleanIp : cleanIp.includes(':') ? `ws://${cleanIp}` : `ws://${cleanIp}:8888`;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'ws:' || !parsed.hostname) throw new Error('invalid');
+    } catch {
+      setErrorMsg('Alamat tidak valid. Gunakan IP HP, misalnya 192.168.1.105:8888.');
+      return;
+    }
     onConnect({
+      id: `android-${Date.now()}`,
+      platform: 'android',
       deviceName: `WiFi (${cleanIp})`,
       wsUrl: url,
       isDemo: false,
@@ -112,7 +143,16 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({ onConnect }) => {
   };
 
   return (
-    <div className="flex h-full bg-brand-navy text-[#E2F8F5]">
+    <div className="flex flex-col h-full bg-brand-navy text-[#E2F8F5]">
+      <div className="flex items-center gap-2 px-5 py-3 border-b border-brand-navy-border shrink-0" aria-label="Jenis perangkat">
+        <button onClick={() => selectPlatform('android')} aria-pressed={platform === 'android'} className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition-colors ${platform === 'android' ? 'bg-brand text-brand-navy border-brand' : 'border-brand-navy-border text-[#94B8C4] hover:text-brand-cyan'}`}>
+          <Smartphone className="w-4 h-4" /> Android
+        </button>
+        <button onClick={() => selectPlatform('ios')} aria-pressed={platform === 'ios'} className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold border transition-colors ${platform === 'ios' ? 'bg-brand text-brand-navy border-brand' : 'border-brand-navy-border text-[#94B8C4] hover:text-brand-cyan'}`}>
+          <Apple className="w-4 h-4" /> iPhone · AirPlay
+        </button>
+      </div>
+      {platform === 'ios' ? <AirplayConnect onConnect={onConnect} /> : <div className="flex flex-1 min-h-0 bg-brand-navy text-[#E2F8F5]">
       {/* ── Left Sidebar: Steps ── */}
       <aside className="w-64 border-r border-brand-navy-border bg-brand-navy-light flex flex-col p-5 gap-6">
         <div className="flex items-center gap-3 pb-4 border-b border-brand-navy-border">
@@ -154,6 +194,8 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({ onConnect }) => {
           <button
             onClick={() =>
               onConnect({
+                id: `demo-${Date.now()}`,
+                platform: 'android',
                 deviceName: 'Mode Simulasi (Demo)',
                 wsUrl: '',
                 isDemo: true,
@@ -361,6 +403,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({ onConnect }) => {
           </div>
         )}
       </main>
+      </div>}
     </div>
   );
 };
