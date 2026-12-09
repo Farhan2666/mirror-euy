@@ -49,6 +49,16 @@ jobs:
       - name: Verify iPhone H.264 profiles in Electron
         run: node scripts/smoke-electron-media.cjs
 
+      - name: Verify Android WebGL rendering and recording in Electron
+        run: node scripts/smoke-electron-renderer.cjs
+
+      - name: Upload Android render comparison
+        uses: actions/upload-artifact@v4
+        with:
+          name: mirror-euy-android-render-check
+          path: test-results/android-renderer.json
+          if-no-files-found: error
+
       - name: Install native AirPlay build dependencies
         uses: msys2/setup-msys2@v2
         with:

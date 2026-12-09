@@ -14,17 +14,18 @@ data class StreamPreset(
     val maxMediaPacketBytes: Int,
 ) {
     companion object {
+        @Suppress("UNUSED_PARAMETER")
         fun forSettings(name: String, shortEdge: Int, fps: Int): StreamPreset {
             val game = name.equals("game", ignoreCase = true)
             val tier = when {
-                shortEdge >= 1000 -> if (game) 8_000_000 else 12_000_000
-                shortEdge >= 700 -> if (game) 5_000_000 else 8_000_000
-                else -> if (game) 3_000_000 else 5_000_000
+                shortEdge >= 1000 -> 12_000_000
+                shortEdge >= 700 -> 8_000_000
+                else -> 5_000_000
             }
-            // Lower frame rates need fewer bits, while each keyframe still needs
-            // adequate quality. Keep 60% of the 60 FPS budget at 15 FPS.
-            val frameRate = fps.coerceIn(15, 60)
-            val maximum = (tier.toLong() * (105 + 2 * frameRate) / 225).toInt()
+            // Restore the original quality budget at either selected frame rate.
+            // Game mode must not silently reduce the image detail needed for a
+            // stream, and choosing 30 FPS must not lower the bitrate again.
+            val maximum = tier
             val softLimit = (if (game) 128L else 256L) * 1024
             val hardLimit = 2L * 1024 * 1024
             return StreamPreset(
@@ -32,7 +33,7 @@ data class StreamPreset(
                 initialBitrateBps = maximum,
                 minBitrateBps = (maximum / 4).coerceAtLeast(500_000),
                 maxBitrateBps = maximum,
-                iFrameIntervalSeconds = if (game) 1 else 2,
+                iFrameIntervalSeconds = 1,
                 videoQueueBytes = softLimit,
                 resumeQueueBytes = (if (game) 16L else 32L) * 1024,
                 audioQueueBytes = hardLimit,

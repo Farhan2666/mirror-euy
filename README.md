@@ -10,27 +10,28 @@ Aplikasi Windows untuk menampilkan layar Android dan iPhone/iPad, mendengarkan a
 
 Koneksi USB membutuhkan ADB di PATH atau di `%USERPROFILE%\platform-tools\adb.exe`. Kontrol klik, geser, dan keyboard memakai ADB dan hanya diarahkan ke identitas perangkat Android yang dipilih. Koneksi WiFi tanpa identitas ADB tidak mengaktifkan kontrol perangkat lain.
 
-### Perbaikan latency 1.2.1
+### Pemulihan jalur Android 1.2.2
 
-Versi 1.2.0 memperkenalkan aturan antrean yang terlalu agresif: satu keyframe besar dapat membuat delta berikutnya dibuang, kemudian pengirim menunggu keyframe lagi meskipun antrean sudah kosong. Regresi ini direproduksi pada koneksi TCP dengan penerima yang berhenti membaca sebentar.
+Pengujian pengguna menunjukkan bahwa perbaikan antrean pada 1.2.1 belum memulihkan kelancaran versi lama. Versi 1.2.2 mengembalikan bagian jalur Android yang berubah sejak `de13423`, sambil mempertahankan dukungan iPhone di aplikasi PC.
 
-- Frame lanjutan sekarang tetap dikirim selama muat dalam batas antrean 2 MiB. Ambang lunak dipakai untuk mendeteksi tekanan yang bertahan, bukan langsung memutus rangkaian video pada lonjakan singkat.
-- Bitrate baru diturunkan setelah tekanan antrean bertahan setidaknya satu detik. Burst keyframe singkat juga tidak otomatis membuang audio dan heartbeat.
-- PC memakai kembali canvas sumber Android sebagai gambar terakhir, menghilangkan satu salinan gambar penuh setiap frame. Sumber iPhone/JPEG tetap disalin sebelum ditutup.
-- PC tidak lagi meminta reset gambar tambahan saat metadata/decoder baru siap. Pemulihan tetap diminta bila antrean startup benar-benar meluap atau gambar pertama belum muncul setelah tiga detik.
+- Android kembali digambar langsung ke canvas WebGL yang terlihat, tanpa menyalin setiap frame video ke canvas 2D. Rotasi dilakukan di GPU; tekstur coretan hanya diperbarui saat coretan berubah. Screenshot dan perekaman tetap memakai canvas tampilan yang sama.
+- HP kembali mencoba encoder pilihan Android terlebih dahulu, dengan profil Baseline dan level yang didukung seperti versi lama. Pengambilan output encoder kembali menunggu frame pada thread tersendiri, tanpa polling empat milidetik di antrean status/rotasi. Akses codec dan penghentian tetap disinkronkan.
+- Target bitrate kembali menjadi **5/8/12 Mbps untuk 480p/720p/1080p**, baik pada 30 maupun 60 FPS. Kedua preset memakai target kualitas tersebut dan interval keyframe satu detik. Penurunan bitrate otomatis dinonaktifkan pada versi pemulihan ini.
+- Audio Android tetap PCM16 stereo 48 kHz, dan konteks pemutaran PC kembali meminta sample rate sumber. Dukungan sumber iPhone 44,1 kHz tetap tersedia.
+- Perbaikan transport 1.2.1 tetap dipakai: burst keyframe tidak langsung memutus rangkaian delta, batas antrean 2 MiB tetap berlaku, dan reset gambar tidak diminta berulang saat startup normal.
 
-Perbaikan ini mengatasi kasus yang direproduksi, tetapi belum merupakan pengukuran latency dari layar HP ke layar PC pada perangkat fisik.
+Ini adalah pemulihan jalur dan pengaturan versi lama, bukan hasil pengukuran latency pada HP pengguna. Target 60 FPS tetap diteruskan ke encoder; FPS aktual dihitung dari frame yang benar-benar diproses.
 
 ### Fitur Android
 
-- **Game** menggunakan target bitrate lebih rendah, keyframe lebih sering, dan ambang deteksi tekanan antrean lebih kecil daripada preset **Layar HP**. Resolusi dan FPS tetap dapat dipilih sebelum memulai sesi.
-- Bitrate menurun saat antrean terus tertekan dan pulih bertahap saat lancar, apabila encoder HP mendukung perubahan bitrate saat berjalan. Jika batas antrean benar-benar tercapai dan video harus dilewati, pengiriman berikutnya menunggu keyframe lengkap agar gambar dapat pulih.
+- **Game** dan **Layar HP** mempertahankan target bitrate versi lama. Resolusi dan FPS dapat dipilih sebelum memulai sesi; Game memakai ambang deteksi antrean dan ambang pemulihan yang lebih kecil.
+- Jika batas antrean benar-benar tercapai dan video harus dilewati, pengiriman berikutnya menunggu keyframe lengkap agar gambar dapat pulih. Koneksi yang tetap macet ditutup tanpa menurunkan target kualitas secara otomatis.
 - Izin audio diselesaikan sebelum dialog berbagi layar. Penolakan izin audio atau notifikasi tidak membatalkan mirroring video. Status server, video, audio, dan jumlah PC ditampilkan terpisah.
 - PC menampilkan target bitrate, FPS pengirim, serta jumlah frame/paket yang dilewati. FPS pada header PC menghitung gambar yang benar-benar ditampilkan. Status audio aktif berarti tangkapan telah dimulai; aplikasi sumber tetap dapat membatasi suara.
 - Koneksi yang terputus mencoba tersambung kembali hingga tiga kali dengan jeda 1, 2, dan 4 detik. USB memperbarui forwarding untuk perangkat yang dipilih. Berhenti dari HP atau kegagalan capture meminta pengguna memulai sesi kembali.
 - Pemindaian WiFi memeriksa metadata pengirim Mirror Euy. Kegagalan pemindaian USB tidak menghapus hasil WiFi, dan sebaliknya. Pemeriksaan metadata ini bukan autentikasi atau pairing Android.
 
-Pasang APK dan PC **1.2.1** bersama untuk memperoleh perbaikan pengiriman dan penggambaran video terbaru. Format video/audio sebelumnya tetap didukung; pengirim lama tidak dianggap putus hanya karena layarnya sedang diam. Rincian implementasi dan skenario pengujian tersedia di [streaming Android](docs/android-streaming.md).
+Pasang APK dan PC **1.2.2** bersama untuk memperoleh pemulihan jalur encoder dan penggambaran video. Format video/audio sebelumnya tetap didukung; pengirim lama tidak dianggap putus hanya karena layarnya sedang diam. Rincian implementasi dan skenario pengujian tersedia di [streaming Android](docs/android-streaming.md).
 
 ## iPhone / iPad — AirPlay
 
@@ -86,7 +87,7 @@ npm run dist
 
 Hasil berada di `release/`. Runtime native beserta source/lisensinya diletakkan di `resources/airplay/win32-x64/` saat build, dan tidak disimpan sebagai binary dalam Git.
 
-Workflow Android menjalankan unit test lalu menghasilkan APK debug untuk pengujian. Versi Android dan PC pada pembaruan ini adalah **1.2.1**. Unduh artifact sesuai kebutuhan:
+Workflow Android menjalankan unit test lalu menghasilkan APK debug untuk pengujian. Versi Android dan PC pada pembaruan ini adalah **1.2.2**. Unduh artifact sesuai kebutuhan:
 
 | Artifact Actions | Isi |
 | --- | --- |
@@ -94,6 +95,7 @@ Workflow Android menjalankan unit test lalu menghasilkan APK debug untuk penguji
 | `mirror-euy-windows-installer` | Installer Windows x64 |
 | `mirror-euy-windows-portable` | Aplikasi PC portable Windows x64 |
 | `mirror-euy-airplay-sources` | Source komponen AirPlay beserta manifest |
+| `mirror-euy-android-render-check` | Hasil uji WebGL dan perbandingan waktu render pada runner CI |
 
 Installer dan portable dipisahkan agar tidak perlu mengunduh keduanya sekaligus. Source/lisensi AirPlay tetap disertakan dalam masing-masing paket PC.
 
@@ -101,6 +103,8 @@ Installer dan portable dipisahkan agar tidak perlu mengunduh keduanya sekaligus.
 
 Tes otomatis mencakup parser RTP, penggabungan H.264, pemulihan setelah kehilangan paket, konversi audio L16, relay UDP/WebSocket lokal, pairing endpoint, start/stop penerima, dan pembatasan kontrol ADB ke perangkat yang dipilih. Windows CI juga menjalankan decoder H.264 Electron dengan sampel Baseline/Main/High serta memeriksa runtime native yang sudah dipaketkan.
 
-Untuk Android, tes JVM memeriksa preset, kebijakan antrean, bitrate adaptif, parameter H.264, serta transport Java-WebSocket lokal. Regresi tambahan memastikan keyframe besar dan delta berikutnya tetap utuh setelah pembaca berhenti sebentar. Tes PC memeriksa kepemilikan cache gambar, penemuan perangkat, timeout gambar pertama, heartbeat, batas percobaan ulang, pembatalan koneksi, dan kegagalan pemindaian secara terpisah. Tes otomatis belum menggantikan pengujian MediaProjection, encoder, izin, rotasi, dan audio pada HP fisik.
+Untuk Android, tes JVM memeriksa target kualitas asli, kebijakan antrean, parameter H.264, serta transport Java-WebSocket lokal. Regresi transport memastikan keyframe besar dan delta berikutnya tetap utuh setelah pembaca berhenti sebentar. Tes PC memeriksa penemuan perangkat, timeout gambar pertama, heartbeat, batas percobaan ulang, dan pembatalan koneksi.
+
+Windows CI juga menjalankan WebGL Electron asli untuk membandingkan warna dengan renderer versi lama, menguji rotasi, coretan, JPEG, screenshot, dan `captureStream`/MediaRecorder. Waktu render 720p/1080p dicatat untuk jalur asli, salinan canvas 1.2.1, dan jalur langsung yang dipulihkan. Angka CI hanya mencakup pekerjaan render pada adapter runner, tidak mencakup decoder, HP, USB/WiFi, atau monitor. Tes otomatis belum menggantikan pengujian MediaProjection, encoder, izin, rotasi, audio, dan latency pada perangkat fisik.
 
 Lihat [rancangan dan verifikasi iPhone](docs/iphone-airplay.md) untuk batas pengujian dan skenario uji perangkat.

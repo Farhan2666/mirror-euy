@@ -48,6 +48,9 @@ import java.net.InetSocketAddress
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 class ScreenCaptureService : Service() {
     companion object {
@@ -80,9 +83,10 @@ class ScreenCaptureService : Service() {
         private var activeInstance: ScreenCaptureService? = null
     }
 
-    // Every MediaCodec operation, projection/display change, and status mutation
-    // runs on this handler. Audio reads use their own thread and the same client
-    // send locks, so codec stop/resize cannot race a dequeue or setParameters.
+    // Service/projection/status work stays on this handler. As in the original
+    // streaming path, a separate thread continuously drains encoder output.
+    // A fair codec lock serializes drain, stop/resize and setParameters without
+    // making video wait for status publication or handler polling intervals.
     private var captureThread: HandlerThread? = null
     @Volatile private var captureHandler: Handler? = null
     @Volatile private var destroying = false
@@ -99,9 +103,12 @@ class ScreenCaptureService : Service() {
     private var displayManager: DisplayManager? = null
     private var wsServer: StreamWebSocketServer? = null
     private val clients = ConcurrentHashMap<WebSocket, WebSocketMediaClient>()
-    private var mediaCodec: MediaCodec? = null
+    @Volatile private var mediaCodec: MediaCodec? = null
     private var encoderSurface: Surface? = null
-    private var encoderActive = false
+    private val codecLock = ReentrantLock(true)
+    @Volatile private var encoderActive = false
+    private var encoderThread: Thread? = null
+    private var firstPicturePending = true
     private val parameterCache = H264ParameterCache(MAX_ENCODED_FRAME_BYTES)
     private var partialFrame: ByteArrayOutputStream? = null
     private var partialTimestampUs = 0L
@@ -120,7 +127,9 @@ class ScreenCaptureService : Service() {
     private var preset = StreamPreset.forSettings("balanced", 720, 60)
     private var bitrateController = AdaptiveBitrateController(preset)
     private var bitrateBps = preset.initialBitrateBps
-    private var adaptiveBitrateEnabled = true
+    // Preserve the original fixed quality target while restoring performance.
+    // Transport queues remain bounded independently of bitrate adaptation.
+    private var adaptiveBitrateEnabled = false
     private var serverStatus = ServerStatus.STOPPED
     private var videoStatus = VideoStatus.STOPPED
     private var audioStatus = AudioStatus.STOPPED
@@ -128,9 +137,9 @@ class ScreenCaptureService : Service() {
     private var phase = StreamPhase.STOPPED
     private var startedAtMs = 0L
     private var encoderStartedAtMs = 0L
-    private var lastVideoFrameAtMs: Long? = null
+    @Volatile private var lastVideoFrameAtMs: Long? = null
     private var fpsTickAtMs = 0L
-    private var fpsCounter = 0
+    private val fpsCounter = AtomicInteger()
     private var sequence = 0L
     private var retiredVideoDrops = 0L
     private var retiredAudioDrops = 0L
@@ -214,20 +223,36 @@ class ScreenCaptureService : Service() {
     }
 
     private fun createH264Encoder(): Pair<MediaCodec, Surface> {
-        val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
-            info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }
-        }
+        // Try the same system-preferred encoder as the smooth original build
+        // before considering another codec. Do not silently change the profile.
+        val fallbackNames = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .filter { info -> info.isEncoder && info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) } }
+            .map { it.name }
+        val attemptedNames = HashSet<String>()
         var lastFailure: Exception? = null
-        for (candidate in candidates.take(6)) {
+        for (name in listOf<String?>(null) + fallbackNames) {
+            if (name != null && name in attemptedNames) continue
             var codec: MediaCodec? = null
             var surface: Surface? = null
             try {
-                val caps = candidate.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                if (!caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) continue
-                codec = MediaCodec.createByCodecName(candidate.name)
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, streamWidth, streamHeight).apply {
+                codec = if (name == null) MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    else MediaCodec.createByCodecName(name)
+                attemptedNames.add(codec.name)
+                val caps = codec.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                require(caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)) {
+                    "Encoder tidak menerima layar sebagai sumber"
+                }
+                val baselineLevel = caps.profileLevels
+                    .filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline }
+                    .maxOfOrNull { it.level } ?: MediaCodecInfo.CodecProfileLevel.AVCLevel5
+                fun format(includeLevel: Boolean) = MediaFormat.createVideoFormat(
+                    MediaFormat.MIMETYPE_VIDEO_AVC, streamWidth, streamHeight
+                ).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                     setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                    // The original supplied the encoder's highest Baseline level.
+                    // Retain it for the selected size/FPS instead of its default.
+                    if (includeLevel) setInteger(MediaFormat.KEY_LEVEL, baselineLevel)
                     setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
                     setInteger(MediaFormat.KEY_FRAME_RATE, targetFps)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, preset.iFrameIntervalSeconds)
@@ -237,11 +262,18 @@ class ScreenCaptureService : Service() {
                     }
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
                 }
-                // Keep Baseline on every fallback. A second encoder may work,
-                // but silently removing KEY_PROFILE breaks the legacy decoder.
-                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                try {
+                    codec.configure(format(includeLevel = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                } catch (error: Exception) {
+                    // Some codecs reject a level hint. Preserve Baseline when
+                    // retrying rather than falling through to Main/High output.
+                    Log.w("MirrorEuy", "Explicit Baseline level rejected by ${codec.name}: ${error.message}")
+                    codec.reset()
+                    codec.configure(format(includeLevel = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                }
                 surface = codec.createInputSurface()
                 codec.start()
+                Log.i("MirrorEuy", "Encoder ${codec.name}: ${streamWidth}x${streamHeight}, target $targetFps FPS, $bitrateBps bps")
                 return codec to surface
             } catch (error: Exception) {
                 lastFailure = error
@@ -249,66 +281,67 @@ class ScreenCaptureService : Service() {
                 try { surface?.release() } catch (_: Exception) {}
             }
         }
-        throw IllegalStateException("Encoder H.264 Baseline tidak tersedia untuk pengaturan ini. Coba 720p / 30 FPS.", lastFailure)
+        throw IllegalStateException("Encoder H.264 Baseline tidak tersedia untuk pengaturan ini.", lastFailure)
     }
 
     private fun startEncoderDrain() {
+        val codec = mediaCodec ?: return
+        val generation = sessionGeneration
         encoderActive = true
+        firstPicturePending = true
         encoderStartedAtMs = SystemClock.elapsedRealtime()
-        captureHandler?.removeCallbacks(drainEncoder)
-        captureHandler?.post(drainEncoder)
-    }
-
-    private val drainEncoder = object : Runnable {
-        override fun run() {
-            if (!running || !encoderActive) return
-            val codec = mediaCodec ?: return
+        encoderThread = Thread({
             val info = MediaCodec.BufferInfo()
             try {
-                // A short non-blocking batch leaves time for stop, resize,
-                // heartbeat, keyframe requests and bitrate changes on this loop.
-                var drained = 0
-                while (drained < 8 && encoderActive && running) {
-                    val index = codec.dequeueOutputBuffer(info, 0)
-                    if (index == MediaCodec.INFO_TRY_AGAIN_LATER) break
-                    if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        for (key in listOf("csd-0", "csd-1")) {
-                            val csd = codec.outputFormat.getByteBuffer(key)?.duplicate() ?: continue
-                            require(csd.remaining() <= 131072) { "Konfigurasi H.264 terlalu besar" }
-                            val bytes = ByteArray(csd.remaining())
-                            csd.get(bytes)
-                            if (bytes.isNotEmpty()) parameterCache.inspect(bytes, allowRawParameter = true)
+                while (running && encoderActive && mediaCodec === codec) {
+                    codecLock.withLock {
+                        if (!running || !encoderActive || mediaCodec !== codec) return@withLock
+                        // Wait for actual output, as the original drain did.
+                        // Release the lock after every buffer so stop/resync can
+                        // run between frames without a fixed 4 ms polling gap.
+                        val index = codec.dequeueOutputBuffer(info, 10_000)
+                        if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            for (key in listOf("csd-0", "csd-1")) {
+                                val csd = codec.outputFormat.getByteBuffer(key)?.duplicate() ?: continue
+                                require(csd.remaining() <= 131072) { "Konfigurasi H.264 terlalu besar" }
+                                val bytes = ByteArray(csd.remaining())
+                                csd.get(bytes)
+                                if (bytes.isNotEmpty()) parameterCache.inspect(bytes, allowRawParameter = true)
+                            }
+                        } else if (index >= 0) {
+                            val bytes = try {
+                                val buffer = codec.getOutputBuffer(index)
+                                if (buffer == null || info.size <= 0) null else {
+                                    require(info.size <= MAX_ENCODED_FRAME_BYTES) { "Frame terlalu besar; turunkan resolusi" }
+                                    buffer.position(info.offset)
+                                    buffer.limit(info.offset + info.size)
+                                    ByteArray(info.size).also { buffer.get(it) }
+                                }
+                            } finally {
+                                // Give the encoder its output slot back before
+                                // packet parsing and per-viewer network work.
+                                codec.releaseOutputBuffer(index, false)
+                            }
+                            if (bytes != null) consumeEncodedBuffer(bytes, info, codec, generation)
+                            check(info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM == 0) {
+                                "Encoder berhenti menghasilkan gambar"
+                            }
                         }
-                        continue
-                    }
-                    if (index < 0) continue
-                    drained++
-                    try {
-                        val buffer = codec.getOutputBuffer(index)
-                        if (buffer != null && info.size > 0) {
-                            require(info.size <= MAX_ENCODED_FRAME_BYTES) { "Frame terlalu besar; turunkan resolusi" }
-                            buffer.position(info.offset)
-                            buffer.limit(info.offset + info.size)
-                            val bytes = ByteArray(info.size)
-                            buffer.get(bytes)
-                            consumeEncodedBuffer(bytes, info)
-                        }
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
-                            throw IllegalStateException("Encoder berhenti menghasilkan gambar")
-                        }
-                    } finally {
-                        codec.releaseOutputBuffer(index, false)
                     }
                 }
             } catch (error: Exception) {
-                if (running && encoderActive) failCapture("Video terhenti: ${error.message}", videoFailure = true)
-                return
+                captureHandler?.post {
+                    if (generation == sessionGeneration && running && encoderActive && mediaCodec === codec) {
+                        failCapture("Video terhenti: ${error.message}", videoFailure = true)
+                    }
+                }
             }
-            if (running && encoderActive) captureHandler?.postDelayed(this, 4)
-        }
+        }, "MirrorEuyH264").apply { start() }
     }
 
-    private fun consumeEncodedBuffer(bytes: ByteArray, info: MediaCodec.BufferInfo) {
+    private fun consumeEncodedBuffer(
+        bytes: ByteArray, info: MediaCodec.BufferInfo, codec: MediaCodec, generation: Long,
+    ) {
         if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
             parameterCache.inspect(bytes, allowRawParameter = true)
             return
@@ -330,11 +363,11 @@ class ScreenCaptureService : Service() {
         }
         val unit = parameterCache.inspect(complete)
         if (!unit.hasPicture) return
-        val firstPicture = videoStatus != VideoStatus.ACTIVE
-        videoStatus = VideoStatus.ACTIVE
+        val firstPicture = firstPicturePending
+        firstPicturePending = false
         val now = SystemClock.elapsedRealtime()
         lastVideoFrameAtMs = now
-        fpsCounter++
+        fpsCounter.incrementAndGet()
         val packet = parameterCache.videoPacket(unit)
         if (packet != null) {
             for (client in clients.values) {
@@ -342,24 +375,37 @@ class ScreenCaptureService : Service() {
                 if (client.sendVideo(packet, unit.keyframe, now) == MediaDecision.DROP) requestSyncFrame()
             }
         } else requestSyncFrame()
-        if (firstPicture) publishStatus()
+        if (firstPicture) captureHandler?.post {
+            if (generation == sessionGeneration && running && encoderActive && mediaCodec === codec) {
+                videoStatus = VideoStatus.ACTIVE
+                publishStatus()
+            }
+        }
     }
 
     private fun stopEncoder() {
+        // Publish stop before taking the lock. The drain cannot start another
+        // dequeue after its current buffer, even when stop is waiting for it.
         encoderActive = false
-        captureHandler?.removeCallbacks(drainEncoder)
-        try { virtualDisplay?.setSurface(null) } catch (_: Exception) {}
-        try { mediaCodec?.stop() } catch (_: Exception) {}
-        try { mediaCodec?.release() } catch (_: Exception) {}
-        try { encoderSurface?.release() } catch (_: Exception) {}
-        mediaCodec = null
-        encoderSurface = null
-        parameterCache.clear()
-        partialFrame = null
+        val thread = encoderThread
+        codecLock.withLock {
+            try { virtualDisplay?.setSurface(null) } catch (_: Exception) {}
+            try { mediaCodec?.stop() } catch (_: Exception) {}
+            try { mediaCodec?.release() } catch (_: Exception) {}
+            try { encoderSurface?.release() } catch (_: Exception) {}
+            mediaCodec = null
+            encoderSurface = null
+            parameterCache.clear()
+            partialFrame = null
+        }
+        // No join while holding codecLock, and the drain never waits for the
+        // capture handler. This also keeps rotation/restart free of deadlocks.
+        try { thread?.join(300) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        encoderThread = null
     }
 
-    private fun requestSyncFrame() {
-        if (!encoderActive || !syncLimiter.tryAcquire(SystemClock.elapsedRealtime())) return
+    private fun requestSyncFrame() = codecLock.withLock {
+        if (!encoderActive || !syncLimiter.tryAcquire(SystemClock.elapsedRealtime())) return@withLock
         try { mediaCodec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }) }
         catch (error: Exception) { Log.w("MirrorEuy", "Encoder keyframe request: ${error.message}") }
     }
@@ -375,10 +421,16 @@ class ScreenCaptureService : Service() {
         captureHandler?.post {
             resizeScheduled = false
             if (!running || virtualDisplay == null) return@post
-            val oldWidth = streamWidth
-            val oldHeight = streamHeight
-            computeStreamDimensions()
-            if (oldWidth == streamWidth && oldHeight == streamHeight) return@post
+            val changed = codecLock.withLock {
+                val oldWidth = streamWidth
+                val oldHeight = streamHeight
+                computeStreamDimensions()
+                (oldWidth != streamWidth || oldHeight != streamHeight).also { changed ->
+                    // Do not publish new geometry with an old encoder's frame.
+                    if (changed) encoderActive = false
+                }
+            }
+            if (!changed) return@post
             try {
                 videoStatus = VideoStatus.STARTING
                 clients.values.forEach { it.markNeedsKeyframe() }
@@ -413,13 +465,13 @@ class ScreenCaptureService : Service() {
         capturedHeight = null
         startedAtMs = SystemClock.elapsedRealtime()
         fpsTickAtMs = startedAtMs
-        fpsCounter = 0
+        fpsCounter.set(0)
         measuredFps = 0
         lastVideoFrameAtMs = null
         retiredVideoDrops = 0
         retiredAudioDrops = 0
         sequence = 0
-        adaptiveBitrateEnabled = true
+        adaptiveBitrateEnabled = false
         syncLimiter = KeyframeRequestLimiter()
         publishStatus()
         try {
@@ -542,16 +594,18 @@ class ScreenCaptureService : Service() {
             if (!running) return
             val now = SystemClock.elapsedRealtime()
             val elapsed = (now - fpsTickAtMs).coerceAtLeast(1)
-            measuredFps = if (clients.isEmpty()) 0 else (fpsCounter * 1000L / elapsed).toInt()
-            fpsCounter = 0
+            val encodedFrames = fpsCounter.getAndSet(0)
+            measuredFps = if (clients.isEmpty()) 0 else (encodedFrames * 1000L / elapsed).toInt()
             fpsTickAtMs = now
             var congested = false
             clients.values.forEach { if (it.checkCongestion(now)) congested = true }
             val proposedBitrate = if (adaptiveBitrateEnabled) bitrateController.update(now, congested, clients.isNotEmpty()) else null
             if (proposedBitrate != null && adaptiveBitrateEnabled && encoderActive) {
                 try {
-                    mediaCodec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, proposedBitrate) })
-                    bitrateBps = proposedBitrate
+                    codecLock.withLock {
+                        mediaCodec?.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, proposedBitrate) })
+                        bitrateBps = proposedBitrate
+                    }
                 } catch (error: Exception) {
                     bitrateController.resetTo(bitrateBps)
                     adaptiveBitrateEnabled = false
@@ -604,7 +658,9 @@ class ScreenCaptureService : Service() {
             }
         }
         publishedSnapshot = CaptureStatusSnapshot(phase, serverStatus, videoStatus, audioStatus, audioMessage,
-            captureError, preset.name, measuredFps, targetFps, bitrateBps, preset.minBitrateBps, preset.maxBitrateBps,
+            captureError, preset.name, measuredFps, targetFps, bitrateBps,
+            if (adaptiveBitrateEnabled) preset.minBitrateBps else bitrateBps,
+            if (adaptiveBitrateEnabled) preset.maxBitrateBps else bitrateBps,
             clientCount, retiredVideoDrops + metrics.sumOf { it.droppedVideoFrames },
             retiredAudioDrops + metrics.sumOf { it.droppedAudioPackets }, lastVideoFrameAtMs?.let { (now - it).coerceAtLeast(0) })
         synchronized(statusLock) {

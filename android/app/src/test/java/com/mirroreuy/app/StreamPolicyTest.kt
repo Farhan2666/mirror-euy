@@ -22,15 +22,17 @@ class StreamPolicyTest {
         assertEquals(0L, policy.droppedVideoFrames)
     }
 
-    @Test fun presetsHaveDifferentEncoderTargetsAndBoundedFrameRateScaling() {
+    @Test fun presetsPreserveOriginalImageQualityAndGopAtEverySelectedFrameRate() {
         for (edge in listOf(480, 720, 1080)) {
             for (fps in listOf(-1, 15, 30, 60, 1000)) {
                 val game = StreamPreset.forSettings("GAME", edge, fps)
                 val balanced = StreamPreset.forSettings("balanced", edge, fps)
                 assertEquals("game", game.name)
                 assertEquals(1, game.iFrameIntervalSeconds)
-                assertEquals(2, balanced.iFrameIntervalSeconds)
-                assertTrue(game.initialBitrateBps < balanced.initialBitrateBps)
+                assertEquals(1, balanced.iFrameIntervalSeconds)
+                val originalBitrate = when (edge) { 1080 -> 12_000_000; 720 -> 8_000_000; else -> 5_000_000 }
+                assertEquals(originalBitrate, game.initialBitrateBps)
+                assertEquals(originalBitrate, balanced.initialBitrateBps)
                 assertTrue(game.videoQueueBytes < balanced.videoQueueBytes)
                 for (value in listOf(game, balanced)) {
                     assertTrue(value.minBitrateBps >= 500_000)
@@ -44,7 +46,7 @@ class StreamPolicyTest {
         }
         assertEquals(StreamPreset.forSettings("balanced", 720, 60), StreamPreset.forSettings("unknown", 720, 999))
         assertEquals(StreamPreset.forSettings("game", 720, 15), StreamPreset.forSettings("game", 720, -1))
-        assertTrue(StreamPreset.forSettings("game", 720, 30).maxBitrateBps < StreamPreset.forSettings("game", 720, 60).maxBitrateBps)
+        assertEquals(StreamPreset.forSettings("game", 720, 30).maxBitrateBps, StreamPreset.forSettings("game", 720, 60).maxBitrateBps)
     }
 
     @Test fun viewerStartsAtIdrAndNeverSendsDeltaAfterADroppedVideoFrame() {

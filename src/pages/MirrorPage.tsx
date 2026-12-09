@@ -23,6 +23,20 @@ interface MirrorPageProps {
 type Point = { x: number; y: number };
 type StreamStatus = 'connecting' | 'waiting' | 'live' | 'error';
 
+function paintAnnotations(context: CanvasRenderingContext2D, width: number, height: number, strokes: Point[][]): void {
+  context.strokeStyle = '#2dd4bf';
+  context.lineWidth = Math.max(3, width / 220);
+  context.lineCap = 'round';
+  context.lineJoin = 'round';
+  for (const stroke of strokes) {
+    if (stroke.length < 2) continue;
+    context.beginPath();
+    context.moveTo(stroke[0].x * width, stroke[0].y * height);
+    for (const point of stroke.slice(1)) context.lineTo(point.x * width, point.y * height);
+    context.stroke();
+  }
+}
+
 export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function MirrorPage({
   session, isFullScreen, isStreamMode, onSetStreamMode, onToggleFullScreen, onDisconnect,
 }, ref) {
@@ -48,6 +62,12 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sourceFrameCacheRef = useRef<SourceFrameCache | null>(null);
+  const androidRendererRef = useRef<YuvWebGLRenderer | null>(null);
+  const androidContextLostRef = useRef(false);
+  const androidResyncRef = useRef<(() => void) | null>(null);
+  const annotationCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const annotationsDirtyRef = useRef(false);
+  const directAndroidCanvas = session.platform === 'android' && !session.isDemo;
   const androidPictureRef = useRef<(() => boolean) | null>(null);
   const dimensionsRef = useRef({ width: 540, height: 1170 });
   const sourceDimensionsRef = useRef({ width: 540, height: 1170 });
@@ -69,7 +89,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
 
   const getAudioGraph = useCallback(() => {
     if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
-      const context = new AudioContext({ latencyHint: 'interactive' });
+      const context = new AudioContext({ latencyHint: 'interactive', sampleRate: audioFormatRef.current.sampleRate });
       audioCtxRef.current = context;
       audioDestRef.current = context.createMediaStreamDestination();
       monitorGainRef.current = context.createGain();
@@ -133,49 +153,110 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
     nextAudioTimeRef.current = audioCtxRef.current?.currentTime ?? 0;
   }, []);
 
-  const drawFrame = useCallback((source: CanvasImageSource, sourceWidth: number, sourceHeight: number, receivedFrame = true, persistentCanvas?: HTMLCanvasElement) => {
-    const canvas = canvasRef.current;
-    if (!canvas || sourceWidth <= 0 || sourceHeight <= 0 || sourceWidth > 8192 || sourceHeight > 8192) return;
-    if (receivedFrame && androidPictureRef.current && !androidPictureRef.current()) return;
-    if (receivedFrame) {
-      const cache = sourceFrameCacheRef.current ??= new SourceFrameCache();
-      if (persistentCanvas) cache.retain(persistentCanvas);
-      else cache.copy(source, sourceWidth, sourceHeight);
-    }
+  const prepareDimensions = useCallback((sourceWidth: number, sourceHeight: number) => {
     sourceDimensionsRef.current = { width: sourceWidth, height: sourceHeight };
     const turn = rotationRef.current;
     const width = turn % 180 ? sourceHeight : sourceWidth;
     const height = turn % 180 ? sourceWidth : sourceHeight;
-    if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
     if (dimensionsRef.current.width !== width || dimensionsRef.current.height !== height) {
       dimensionsRef.current = { width, height };
       setCanvasSize({ width, height });
       strokesRef.current = [];
+      annotationsDirtyRef.current = true;
     }
-    const context = canvas.getContext('2d', { alpha: false });
-    if (!context) throw new Error('Canvas video tidak tersedia.');
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.clearRect(0, 0, width, height);
-    context.translate(width / 2, height / 2);
-    context.rotate(turn * Math.PI / 180);
-    context.drawImage(source, -sourceWidth / 2, -sourceHeight / 2, sourceWidth, sourceHeight);
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.strokeStyle = '#2dd4bf';
-    context.lineWidth = Math.max(3, width / 220);
-    context.lineCap = 'round';
-    context.lineJoin = 'round';
-    for (const stroke of strokesRef.current) {
-      if (stroke.length < 2) continue;
-      context.beginPath();
-      context.moveTo(stroke[0].x * width, stroke[0].y * height);
-      for (const point of stroke.slice(1)) context.lineTo(point.x * width, point.y * height);
-      context.stroke();
+    return { width, height, turn };
+  }, []);
+
+  const getAndroidRenderer = useCallback(() => {
+    if (!androidRendererRef.current) {
+      if (!canvasRef.current) throw new Error('Canvas video tidak tersedia.');
+      // The displayed/recorded canvas is the WebGL target, just as in 1.0.
+      androidRendererRef.current = new YuvWebGLRenderer(canvasRef.current);
+      annotationsDirtyRef.current = true;
+    }
+    return androidRendererRef.current;
+  }, []);
+
+  const updateAndroidAnnotations = useCallback((renderer: YuvWebGLRenderer, width: number, height: number) => {
+    if (!annotationsDirtyRef.current) return;
+    if (strokesRef.current.length === 0) renderer.setOverlay(null);
+    else {
+      const canvas = annotationCanvasRef.current ??= document.createElement('canvas');
+      if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('Canvas coretan tidak tersedia.');
+      context.clearRect(0, 0, width, height);
+      paintAnnotations(context, width, height, strokesRef.current);
+      renderer.setOverlay(canvas);
+    }
+    annotationsDirtyRef.current = false;
+  }, []);
+
+  const drawAndroidFrame = useCallback((yuv: Uint8Array, sourceWidth: number, sourceHeight: number) => {
+    if (androidContextLostRef.current || !canvasRef.current || sourceWidth <= 0 || sourceHeight <= 0 || sourceWidth > 8192 || sourceHeight > 8192) return;
+    if (androidPictureRef.current && !androidPictureRef.current()) return;
+    const { width, height, turn } = prepareDimensions(sourceWidth, sourceHeight);
+    const renderer = getAndroidRenderer();
+    updateAndroidAnnotations(renderer, width, height);
+    renderer.render(yuv, sourceWidth, sourceHeight, turn);
+    frameStatsRef.current.count++;
+    setStatus('live');
+  }, [prepareDimensions, getAndroidRenderer, updateAndroidAnnotations]);
+
+  const drawFrame = useCallback((source: CanvasImageSource, sourceWidth: number, sourceHeight: number, receivedFrame = true) => {
+    const canvas = canvasRef.current;
+    if ((directAndroidCanvas && androidContextLostRef.current) || !canvas || sourceWidth <= 0 || sourceHeight <= 0 || sourceWidth > 8192 || sourceHeight > 8192) return;
+    if (receivedFrame && androidPictureRef.current && !androidPictureRef.current()) return;
+    const { width, height, turn } = prepareDimensions(sourceWidth, sourceHeight);
+    if (directAndroidCanvas) {
+      // Legacy JPEG frames cannot request a 2D context on a WebGL canvas.
+      const renderer = getAndroidRenderer();
+      updateAndroidAnnotations(renderer, width, height);
+      renderer.renderImage(source as TexImageSource, sourceWidth, sourceHeight, turn);
+    } else {
+      if (receivedFrame) (sourceFrameCacheRef.current ??= new SourceFrameCache()).copy(source, sourceWidth, sourceHeight);
+      if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+      const context = canvas.getContext('2d', { alpha: false });
+      if (!context) throw new Error('Canvas video tidak tersedia.');
+      context.setTransform(1, 0, 0, 1, 0, 0);
+      context.clearRect(0, 0, width, height);
+      context.translate(width / 2, height / 2);
+      context.rotate(turn * Math.PI / 180);
+      context.drawImage(source, -sourceWidth / 2, -sourceHeight / 2, sourceWidth, sourceHeight);
+      context.setTransform(1, 0, 0, 1, 0, 0);
+      paintAnnotations(context, width, height, strokesRef.current);
     }
     if (receivedFrame) {
       frameStatsRef.current.count++;
       setStatus('live');
     }
-  }, []);
+  }, [directAndroidCanvas, prepareDimensions, getAndroidRenderer, updateAndroidAnnotations]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!directAndroidCanvas || !canvas) return;
+    const lost = (event: Event) => {
+      event.preventDefault();
+      androidContextLostRef.current = true;
+      androidRendererRef.current?.dispose();
+      androidRendererRef.current = null;
+      setStatus('waiting'); setStatusText('Menunggu pemulihan tampilan Android...');
+    };
+    const restored = () => {
+      androidContextLostRef.current = false;
+      annotationsDirtyRef.current = true;
+      androidResyncRef.current?.();
+    };
+    canvas.addEventListener('webglcontextlost', lost);
+    canvas.addEventListener('webglcontextrestored', restored);
+    return () => {
+      canvas.removeEventListener('webglcontextlost', lost);
+      canvas.removeEventListener('webglcontextrestored', restored);
+      androidContextLostRef.current = false;
+      androidRendererRef.current?.dispose();
+      androidRendererRef.current = null;
+    };
+  }, [directAndroidCanvas]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -188,9 +269,16 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
   }, []);
 
   const redrawLastFrame = useCallback(() => {
+    const renderer = androidRendererRef.current;
+    if (directAndroidCanvas && renderer) {
+      const { width, height, turn } = prepareDimensions(sourceDimensionsRef.current.width, sourceDimensionsRef.current.height);
+      updateAndroidAnnotations(renderer, width, height);
+      renderer.redraw(turn);
+      return;
+    }
     const frame = sourceFrameCacheRef.current?.current;
     if (frame) drawFrame(frame, frame.width, frame.height, false);
-  }, [drawFrame]);
+  }, [directAndroidCanvas, prepareDimensions, updateAndroidAnnotations, drawFrame]);
 
   useEffect(() => {
     if (session.isDemo) return;
@@ -204,8 +292,6 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
     let jpegBusy = false;
     let pendingJpeg: Uint8Array | null = null;
     let mediaGeneration = 0;
-    let androidCanvas: HTMLCanvasElement | null = null;
-    let androidRenderer: YuvWebGLRenderer | null = null;
     let socket: WebSocket | null = null;
     let androidConnection: AndroidConnection | null = null;
     setStatus('connecting');
@@ -260,11 +346,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
             startupOverflow = false;
           } else if (message.type === 'pictureReady') {
             try {
-              if (!androidCanvas) androidCanvas = document.createElement('canvas');
-              if (!androidRenderer) androidRenderer = new YuvWebGLRenderer(androidCanvas);
-              androidRenderer.render(new Uint8Array(message.data), message.width, message.height);
-              // The WebGL canvas preserves its last pixels and outlives this callback.
-              drawFrame(androidCanvas, message.width, message.height, true, androidCanvas);
+              drawAndroidFrame(new Uint8Array(message.data), message.width, message.height);
             } catch (error) { fail(error instanceof Error ? error.message : 'Gagal menampilkan video Android.'); }
           }
         };
@@ -354,6 +436,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
           onSenderStatus: value => { if (!disposed) setSenderStatus(value); },
         });
         androidPictureRef.current = () => androidConnection!.pictureReceived();
+        androidResyncRef.current = () => androidConnection!.requestResync();
         androidConnection.start();
       }
     } catch (error) { fail(error instanceof Error ? error.message : 'Koneksi video gagal disiapkan.'); }
@@ -362,11 +445,12 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
       socket?.close();
       androidConnection?.stop();
       androidPictureRef.current = null;
+      androidResyncRef.current = null;
       clearPendingAudio();
       nativeDecoder?.close(); stopAndroidWorker();
       queuedNals = []; pendingJpeg = null;
     };
-  }, [session.id, session.platform, session.isDemo, session.connectionType, session.adbSerial, sourceUrl, retry, drawFrame, playPcmAudio, clearPendingAudio]);
+  }, [session.id, session.platform, session.isDemo, session.connectionType, session.adbSerial, sourceUrl, retry, drawFrame, drawAndroidFrame, playPcmAudio, clearPendingAudio]);
 
   useEffect(() => {
     if (session.platform !== 'ios' || !window.electronAPI?.onAirplayStatus) return;
@@ -456,13 +540,13 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
     event.currentTarget.focus({ preventScroll: true });
     const point = coordinates(event); event.currentTarget.setPointerCapture(event.pointerId);
     if (isAnnotating) {
-      const stroke = [{ x: point.x, y: point.y }]; strokesRef.current = [...strokesRef.current.slice(-99), stroke]; activeStrokeRef.current = stroke;
+      const stroke = [{ x: point.x, y: point.y }]; strokesRef.current = [...strokesRef.current.slice(-99), stroke]; activeStrokeRef.current = stroke; annotationsDirtyRef.current = true;
     } else if (controlAvailable && adbReady && isControlEnabled) dragRef.current = { ...point, time: performance.now() };
   };
   const onPointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const stroke = activeStrokeRef.current;
     if (!isAnnotating || !stroke || stroke.length >= 2000) return;
-    const point = coordinates(event); stroke.push({ x: point.x, y: point.y });
+    const point = coordinates(event); stroke.push({ x: point.x, y: point.y }); annotationsDirtyRef.current = true;
     redrawLastFrame();
   };
   const onPointerUp = (event: React.PointerEvent<HTMLCanvasElement>) => {
@@ -544,9 +628,9 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
             {recording.isSaving ? 'Menyimpan...' : recording.isRecording ? 'Stop & Simpan' : recording.hasPendingRecording ? 'Simpan Rekaman' : 'Mulai Rekam'}
           </button>
           <button onClick={takeScreenshot} disabled={status !== 'live'} className={buttonClass}><Camera className="w-4 h-4 text-brand-cyan" />Screenshot</button>
-          <button onClick={() => { const next = (rotationRef.current + 90) % 360; rotationRef.current = next; setRotation(next); strokesRef.current = []; redrawLastFrame(); }} disabled={status !== 'live'} className={buttonClass}><RotateCw className="w-4 h-4 text-brand-cyan" />Putar Tampilan</button>
+          <button onClick={() => { const next = (rotationRef.current + 90) % 360; rotationRef.current = next; setRotation(next); strokesRef.current = []; annotationsDirtyRef.current = true; redrawLastFrame(); }} disabled={status !== 'live'} className={buttonClass}><RotateCw className="w-4 h-4 text-brand-cyan" />Putar Tampilan</button>
           <button onClick={() => { setIsAnnotating(value => !value); activeStrokeRef.current = null; dragRef.current = null; }} disabled={status !== 'live'} className={`${buttonClass} ${isAnnotating ? 'text-brand-light' : ''}`}><PenTool className="w-4 h-4" />{isAnnotating ? 'Selesai Coret' : 'Coret Layar'}</button>
-          {isAnnotating && <button onClick={() => { strokesRef.current = []; activeStrokeRef.current = null; redrawLastFrame(); }} className={buttonClass}><Trash2 className="w-4 h-4" />Hapus Coretan</button>}
+          {isAnnotating && <button onClick={() => { strokesRef.current = []; activeStrokeRef.current = null; annotationsDirtyRef.current = true; redrawLastFrame(); }} className={buttonClass}><Trash2 className="w-4 h-4" />Hapus Coretan</button>}
           <button onClick={() => { setIsMuted(value => !value); void unlockAudio(); }} className={buttonClass}>{isMuted ? <VolumeX className="w-4 h-4 text-orange-300" /> : <Volume2 className="w-4 h-4 text-brand-light" />}{isMuted ? 'Suara PC: Mati' : 'Suara PC: Nyala'}</button>
           {session.platform === 'ios' && <p className="text-xs text-[#94B8C4] px-1">Gunakan iPhone untuk mengetuk, mengetik, dan membuka aplikasi.</p>}
           {controlAvailable && <>
