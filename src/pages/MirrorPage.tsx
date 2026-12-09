@@ -8,6 +8,7 @@ import { canControlSession, type MirrorSession } from '../types/session';
 import { NativeH264Decoder } from '../utils/nativeH264Decoder';
 import { YuvWebGLRenderer } from '../utils/yuvRenderer';
 import { useCanvasRecording } from '../hooks/useCanvasRecording';
+import { AndroidConnection, type AndroidSenderStatus } from '../utils/androidConnection';
 
 export interface MirrorPageHandle { finalizeRecording(): Promise<boolean>; }
 interface MirrorPageProps {
@@ -30,6 +31,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
   const [sourceUrl, setSourceUrl] = useState(session.wsUrl);
   const [retry, setRetry] = useState(0);
   const [fps, setFps] = useState(0);
+  const [senderStatus, setSenderStatus] = useState<AndroidSenderStatus | null>(null);
   const [isMuted, setIsMuted] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
   const [isAnnotating, setIsAnnotating] = useState(false);
@@ -45,7 +47,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const lastSourceFrameRef = useRef<HTMLCanvasElement | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
+  const androidPictureRef = useRef<(() => boolean) | null>(null);
   const dimensionsRef = useRef({ width: 540, height: 1170 });
   const sourceDimensionsRef = useRef({ width: 540, height: 1170 });
   const rotationRef = useRef(0);
@@ -124,9 +126,16 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
     } catch { /* A disconnect can close the audio context while its last packet arrives. */ }
   }, [getAudioGraph]);
 
+  const clearPendingAudio = useCallback(() => {
+    for (const source of audioSourcesRef.current) { try { source.stop(); } catch {} }
+    audioSourcesRef.current.clear();
+    nextAudioTimeRef.current = audioCtxRef.current?.currentTime ?? 0;
+  }, []);
+
   const drawFrame = useCallback((source: CanvasImageSource, sourceWidth: number, sourceHeight: number, receivedFrame = true) => {
     const canvas = canvasRef.current;
     if (!canvas || sourceWidth <= 0 || sourceHeight <= 0 || sourceWidth > 8192 || sourceHeight > 8192) return;
+    if (receivedFrame && androidPictureRef.current && !androidPictureRef.current()) return;
     if (receivedFrame) {
       if (!lastSourceFrameRef.current) lastSourceFrameRef.current = document.createElement('canvas');
       const lastFrame = lastSourceFrameRef.current;
@@ -166,15 +175,19 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
       context.stroke();
     }
     if (receivedFrame) {
-      const now = performance.now();
-      const stats = frameStatsRef.current;
-      stats.count++;
-      if (now - stats.start >= 1000) {
-        setFps(Math.round(stats.count * 1000 / (now - stats.start)));
-        frameStatsRef.current = { count: 0, start: now };
-      }
+      frameStatsRef.current.count++;
       setStatus('live');
     }
+  }, []);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const now = performance.now();
+      const stats = frameStatsRef.current;
+      setFps(Math.round(stats.count * 1000 / Math.max(1, now - stats.start)));
+      frameStatsRef.current = { count: 0, start: now };
+    }, 1000);
+    return () => clearInterval(timer);
   }, []);
 
   const redrawLastFrame = useCallback(() => {
@@ -192,16 +205,21 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
     let queuedNals: Uint8Array[] = [];
     let jpegBusy = false;
     let pendingJpeg: Uint8Array | null = null;
+    let mediaGeneration = 0;
     let androidCanvas: HTMLCanvasElement | null = null;
     let androidRenderer: YuvWebGLRenderer | null = null;
     let socket: WebSocket | null = null;
+    let androidConnection: AndroidConnection | null = null;
     setStatus('connecting');
+    setSenderStatus(null);
     setStatusText(session.platform === 'ios' ? 'Menunggu gambar dari iPhone...' : 'Menghubungkan ke Android...');
     setFps(0);
     frameStatsRef.current = { count: 0, start: performance.now() };
     const fail = (message: string) => {
       if (disposed) return;
       fatalDecoderError = true;
+      androidConnection?.stop();
+      clearPendingAudio();
       setStatus('error'); setStatusText(message); setFps(0);
     };
     const sendToWorker = (nal: Uint8Array) => {
@@ -209,15 +227,80 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
       worker?.postMessage({ type: 'decode', renderStateId: 1, data: copy.buffer, offset: 0, length: copy.length }, [copy.buffer]);
     };
     const decodeJpeg = async (bytes: Uint8Array): Promise<void> => {
+      const generation = mediaGeneration;
       jpegBusy = true;
       try {
         const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)], { type: 'image/jpeg' }));
-        try { if (!disposed) drawFrame(bitmap, bitmap.width, bitmap.height); }
+        try { if (!disposed && !fatalDecoderError && generation === mediaGeneration) drawFrame(bitmap, bitmap.width, bitmap.height); }
         finally { bitmap.close(); }
       } catch { /* Keep the last complete frame while waiting for the next JPEG. */ }
       finally {
+        if (generation !== mediaGeneration) return;
         jpegBusy = false;
         if (pendingJpeg && !disposed) { const next = pendingJpeg; pendingJpeg = null; void decodeJpeg(next); }
+      }
+    };
+    const stopAndroidWorker = () => {
+      if (worker) { worker.onmessage = worker.onerror = null; worker.terminate(); worker = null; }
+      workerReady = false;
+      queuedNals = [];
+    };
+    const startAndroidWorker = () => {
+      stopAndroidWorker();
+      try {
+        worker = new Worker(new URL('../workers/h264.worker.ts', import.meta.url), { type: 'module' });
+        worker.onerror = () => fail('Decoder Android gagal dimuat. Coba sambungkan kembali.');
+        worker.onmessage = event => {
+          if (disposed || fatalDecoderError) return;
+          const message = event.data;
+          if (message.type === 'decoderReady') {
+            workerReady = true;
+            for (const nal of queuedNals) sendToWorker(nal);
+            queuedNals = [];
+            androidConnection?.requestResync();
+          } else if (message.type === 'pictureReady') {
+            try {
+              if (!androidCanvas) androidCanvas = document.createElement('canvas');
+              if (!androidRenderer) androidRenderer = new YuvWebGLRenderer(androidCanvas);
+              androidRenderer.render(new Uint8Array(message.data), message.width, message.height);
+              drawFrame(androidCanvas, message.width, message.height);
+            } catch (error) { fail(error instanceof Error ? error.message : 'Gagal menampilkan video Android.'); }
+          }
+        };
+      } catch (error) { fail(error instanceof Error ? error.message : 'Decoder Android gagal disiapkan.'); }
+    };
+    const receiveData = (data: string | ArrayBuffer) => {
+      if (disposed || fatalDecoderError) return;
+      if (typeof data === 'string') {
+        try {
+          const info = JSON.parse(data);
+          if (info.type === 'info') {
+            if (typeof info.device === 'string' && info.device.trim()) setDeviceName(info.device.slice(0, 120));
+            if ([8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000].includes(info.audioSampleRate)) audioFormatRef.current.sampleRate = info.audioSampleRate;
+            if (info.audioChannels === 1 || info.audioChannels === 2) audioFormatRef.current.channels = info.audioChannels;
+          } else if (info.type === 'reset') nativeDecoder?.reset();
+          else if (session.platform === 'ios' && info.type === 'status' && info.status === 'waiting') {
+            nativeDecoder?.reset();
+            clearPendingAudio();
+            setStatus('waiting');
+            setStatusText(typeof info.message === 'string' ? info.message : 'Pilih Mirror Euy lagi dari Pencerminan Layar iPhone.');
+            setFps(0);
+          }
+        } catch { /* Unknown metadata must not interrupt independently framed media. */ }
+        return;
+      }
+      const packet = new Uint8Array(data);
+      if (packet.length < 2) return;
+      if (packet[0] === 0x02) playPcmAudio(packet.subarray(1));
+      else if (packet[0] === 0x03) {
+        if (nativeDecoder) nativeDecoder.push(packet.subarray(1));
+        else if (workerReady) sendToWorker(packet.subarray(1));
+        else if (queuedNals.length < 30) queuedNals.push(new Uint8Array(packet.subarray(1)));
+        // Retain the bootstrap SPS/PPS and IDR for older senders without resync.
+        else androidConnection?.requestResync();
+      } else if (packet[0] === 0x01) {
+        if (jpegBusy) pendingJpeg = packet.subarray(1);
+        else void decodeJpeg(packet.subarray(1));
       }
     };
     try {
@@ -232,85 +315,57 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
           waiting: () => { if (!disposed && !fatalDecoderError) { setStatus('waiting'); setStatusText('Menyelaraskan gambar iPhone...'); } },
           resync: () => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'resync' })); },
         });
-      } else {
-        worker = new Worker(new URL('../workers/h264.worker.ts', import.meta.url), { type: 'module' });
-        worker.onerror = () => fail('Decoder Android gagal dimuat. Coba sambungkan kembali.');
-        worker.onmessage = event => {
-          if (disposed || fatalDecoderError) return;
-          const message = event.data;
-          if (message.type === 'decoderReady') {
-            workerReady = true;
-            for (const nal of queuedNals) sendToWorker(nal);
-            queuedNals = [];
-          } else if (message.type === 'pictureReady') {
-            try {
-              if (!androidCanvas) androidCanvas = document.createElement('canvas');
-              if (!androidRenderer) androidRenderer = new YuvWebGLRenderer(androidCanvas);
-              androidRenderer.render(new Uint8Array(message.data), message.width, message.height);
-              drawFrame(androidCanvas, message.width, message.height);
-            } catch (error) { fail(error instanceof Error ? error.message : 'Gagal menampilkan video Android.'); }
+        socket = new WebSocket(sourceUrl);
+        socket.binaryType = 'arraybuffer';
+        socket.onopen = () => {
+          if (!disposed && !fatalDecoderError) { setStatus('waiting'); setStatusText('Terhubung. Menunggu gambar dari iPhone...'); }
+        };
+        socket.onmessage = event => receiveData(event.data);
+        socket.onerror = () => {
+          if (!disposed && !fatalDecoderError) { setStatus('error'); setStatusText('Koneksi penerima iPhone terputus. Coba hubungkan kembali.'); }
+        };
+        socket.onclose = () => {
+          if (!disposed && !fatalDecoderError) {
+            clearPendingAudio();
+            setStatus('error'); setStatusText('Penerima AirPlay terputus. Sambungkan ulang atau kembali ke halaman koneksi.'); setFps(0);
           }
         };
-      }
-      socket = new WebSocket(sourceUrl);
-      socket.binaryType = 'arraybuffer';
-      wsRef.current = socket;
-      socket.onopen = () => {
-        if (!disposed && !fatalDecoderError) { setStatus('waiting'); setStatusText('Terhubung. Menunggu gambar dari perangkat...'); }
-      };
-      socket.onmessage = event => {
-        if (disposed || fatalDecoderError) return;
-        if (typeof event.data === 'string') {
-          try {
-            const info = JSON.parse(event.data);
-            if (info.type === 'info') {
-              if (typeof info.device === 'string' && info.device.trim()) setDeviceName(info.device.slice(0, 120));
-              if ([8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000].includes(info.audioSampleRate)) audioFormatRef.current.sampleRate = info.audioSampleRate;
-              if (info.audioChannels === 1 || info.audioChannels === 2) audioFormatRef.current.channels = info.audioChannels;
-            } else if (info.type === 'reset') nativeDecoder?.reset();
-            else if (info.type === 'status' && info.status === 'waiting') {
-              nativeDecoder?.reset();
-              setStatus('waiting');
-              setStatusText(typeof info.message === 'string' ? info.message : 'Pilih Mirror Euy lagi dari Pencerminan Layar iPhone.');
-              setFps(0);
+      } else {
+        androidConnection = new AndroidConnection({
+          url: sourceUrl,
+          prepare: session.connectionType === 'USB' && session.adbSerial ? async () => {
+            const result = await window.electronAPI?.adbForward(session.adbSerial!);
+            if (!result?.success) throw new Error(result?.error || 'Jalur USB belum tersedia. Periksa kabel dan izin USB Debugging.');
+          } : undefined,
+          onState: (next, message) => {
+            if (disposed || fatalDecoderError) return;
+            setStatus(next === 'reconnecting' ? 'connecting' : next);
+            setStatusText(message); setFps(0);
+            if (next !== 'waiting') {
+              mediaGeneration++; pendingJpeg = null; jpegBusy = false;
+              stopAndroidWorker(); clearPendingAudio();
+              if (next !== 'error') setSenderStatus(null);
             }
-          } catch { /* Unknown metadata must not interrupt independently framed media. */ }
-          return;
-        }
-        const packet = new Uint8Array(event.data as ArrayBuffer);
-        if (packet.length < 2) return;
-        if (packet[0] === 0x02) playPcmAudio(packet.subarray(1));
-        else if (packet[0] === 0x03) {
-          if (nativeDecoder) nativeDecoder.push(packet.subarray(1));
-          else if (workerReady) sendToWorker(packet.subarray(1));
-          else if (queuedNals.length < 30) queuedNals.push(new Uint8Array(packet.subarray(1)));
-        } else if (packet[0] === 0x01) {
-          if (jpegBusy) pendingJpeg = packet.subarray(1);
-          else void decodeJpeg(packet.subarray(1));
-        }
-      };
-      socket.onerror = () => {
-        if (!disposed && !fatalDecoderError) {
-          setStatus('error');
-          setStatusText(session.platform === 'ios' ? 'Koneksi penerima iPhone terputus. Coba hubungkan kembali.' : 'Gagal terhubung. Tekan Mulai Mirroring di aplikasi Android, lalu coba lagi.');
-        }
-      };
-      socket.onclose = () => {
-        if (!disposed && !fatalDecoderError) {
-          setStatus('error');
-          setStatusText(session.platform === 'ios' ? 'Penerima AirPlay terputus. Sambungkan ulang atau kembali ke halaman koneksi.' : 'Koneksi terputus dari Android.');
-          setFps(0);
-        }
-      };
+            frameStatsRef.current = { count: 0, start: performance.now() };
+          },
+          onOpen: startAndroidWorker,
+          onData: receiveData,
+          onSenderStatus: value => { if (!disposed) setSenderStatus(value); },
+        });
+        androidPictureRef.current = () => androidConnection!.pictureReceived();
+        androidConnection.start();
+      }
     } catch (error) { fail(error instanceof Error ? error.message : 'Koneksi video gagal disiapkan.'); }
     return () => {
       disposed = true;
       socket?.close();
-      if (wsRef.current === socket) wsRef.current = null;
-      nativeDecoder?.close(); worker?.terminate();
+      androidConnection?.stop();
+      androidPictureRef.current = null;
+      clearPendingAudio();
+      nativeDecoder?.close(); stopAndroidWorker();
       queuedNals = []; pendingJpeg = null;
     };
-  }, [session.id, session.platform, session.isDemo, sourceUrl, retry, drawFrame, playPcmAudio]);
+  }, [session.id, session.platform, session.isDemo, session.connectionType, session.adbSerial, sourceUrl, retry, drawFrame, playPcmAudio, clearPendingAudio]);
 
   useEffect(() => {
     if (session.platform !== 'ios' || !window.electronAPI?.onAirplayStatus) return;
@@ -458,7 +513,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
           <div className={`relative bg-black overflow-hidden ${hideChrome ? '' : 'rounded-2xl border-2 border-brand-navy-border shadow-2xl'}`} style={{ width: displayWidth, height: displayHeight }}>
             <canvas ref={canvasRef} tabIndex={0} className="outline-none" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={() => { dragRef.current = null; activeStrokeRef.current = null; }} onWheel={onWheel} aria-label={`Layar ${deviceName}`} style={{ width: '100%', height: '100%', display: 'block', touchAction: 'none', cursor: isAnnotating ? 'crosshair' : controlAvailable && adbReady && isControlEnabled ? 'pointer' : 'default' }} />
             {tapRipple && <div className="absolute w-6 h-6 -ml-3 -mt-3 rounded-full bg-brand-light/50 border-2 border-white pointer-events-none animate-ping" style={{ left: `${tapRipple.x}%`, top: `${tapRipple.y}%` }} />}
-            {status === 'live' && !audioUnlocked && !isMuted && !session.isDemo && <button onClick={() => void unlockAudio()} className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-2 rounded-full bg-brand-navy/90 border border-brand/40 text-xs whitespace-nowrap"><Volume2 className="w-4 h-4 text-brand-light" />Klik untuk aktifkan suara</button>}
+            {status === 'live' && !audioUnlocked && !isMuted && !session.isDemo && (!senderStatus || senderStatus.audioStatus === 'active') && <button onClick={() => void unlockAudio()} className="absolute bottom-4 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-2 rounded-full bg-brand-navy/90 border border-brand/40 text-xs whitespace-nowrap"><Volume2 className="w-4 h-4 text-brand-light" />Klik untuk aktifkan suara</button>}
             {status !== 'live' && <div className="absolute inset-0 bg-brand-navy/95 flex flex-col items-center justify-center gap-3 p-6 text-center" role="status">
               {status !== 'error' && <Loader2 className="w-6 h-6 text-brand-light animate-spin" />}<p className="text-sm text-[#E2F8F5]">{statusText}</p>
               {status === 'error' && <button onClick={() => session.platform === 'ios' ? void disconnect() : setRetry(value => value + 1)} disabled={disconnecting || recording.isSaving} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-brand text-brand-navy text-xs font-semibold disabled:opacity-50"><RefreshCw className="w-4 h-4" />{session.platform === 'ios' ? 'Kembali ke Koneksi iPhone' : 'Hubungkan Lagi'}</button>}
@@ -473,6 +528,13 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
           {hideChrome && message && <div role="alert" className="absolute bottom-3 left-3 right-3 p-3 rounded-lg bg-black/90 border border-amber-400/40 text-sm text-amber-200">{message}</div>}
         </div>
         <aside className={`${hideChrome ? 'hidden' : 'flex'} w-56 flex-col gap-2.5 p-4 border-l border-brand-navy-border bg-brand-navy-light shrink-0 overflow-y-auto`}>
+          {session.platform === 'android' && senderStatus && <section aria-label="Status pengirim Android" className="rounded-xl p-3 border border-brand-navy-border bg-brand-navy text-xs space-y-1.5">
+            <p className="font-semibold text-brand-cyan">HP · {senderStatus.preset === 'game' ? 'Game' : 'Seimbang'}</p>
+            <p className="text-[#94B8C4]">{senderStatus.fps} / {senderStatus.targetFps} FPS · {(senderStatus.bitrateBps / 1_000_000).toFixed(1)} Mbps target</p>
+            <p>Audio HP: {{ active: 'tangkapan aktif', starting: 'menyiapkan', stopped: 'berhenti', permission_denied: 'izin belum diberikan', unsupported: 'belum didukung', error: 'gagal dimulai' }[senderStatus.audioStatus]}</p>
+            {senderStatus.audioMessage && <p className="text-[#94B8C4]">{senderStatus.audioMessage}</p>}
+            <p className="text-[#94B8C4]" title="Total frame/paket yang dilewati pengirim untuk seluruh koneksi selama sesi ini.">Dilewati: {senderStatus.droppedVideoFrames} video · {senderStatus.droppedAudioPackets} audio</p>
+          </section>}
           <p className="text-xs uppercase tracking-wider font-semibold text-brand-cyan/70">Kontrol</p>
           <button onClick={onToggleFullScreen} className={buttonClass}><Maximize2 className="w-4 h-4 text-brand-cyan" />Layar Penuh</button>
           <button onClick={() => onSetStreamMode(true)} className={buttonClass} title="Jendela bersih untuk Window Capture di OBS / TikTok Studio (F10)"><Tv2 className="w-4 h-4 text-purple-300" />Mode OBS / TT Studio</button>

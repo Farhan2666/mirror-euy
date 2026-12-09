@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Wifi, Usb, RefreshCw, Smartphone, ChevronRight, Play, Apple } from 'lucide-react';
 import type { MirrorSession } from '../types/session';
 import { AirplayConnect } from '../components/AirplayConnect';
+import { scanAndroidDevices } from '../utils/androidScan';
 import logoImg from '../assets/logo.png';
 
 interface ConnectPageProps {
@@ -36,6 +37,8 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({ onConnect, initialPlat
   const [hasAdb, setHasAdb] = useState(true);
   const [manualIp, setManualIp] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [scanErrors, setScanErrors] = useState({ usb: '', wifi: '' });
+  const scanGeneration = useRef(0);
 
   const api = window.electronAPI;
 
@@ -47,33 +50,37 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({ onConnect, initialPlat
   };
 
   const scan = async () => {
+    const generation = ++scanGeneration.current;
     setScanning(true);
     setErrorMsg('');
-    try {
-      const [usbRes, wifiRes] = await Promise.all([
-        api?.detectUsbDevices ? api.detectUsbDevices() : Promise.resolve({ hasAdb: false, devices: [] }),
-        api?.detectWifiDevices ? api.detectWifiDevices() : Promise.resolve({ localIps: [], devices: [] }),
-      ]);
+    const { usb, wifi } = await scanAndroidDevices(api);
+    if (generation !== scanGeneration.current) return;
+    setScanErrors({
+      usb: usb.status === 'rejected' ? 'Pemindaian USB gagal. Periksa ADB dan kabel, lalu pindai lagi. Hasil sebelumnya tetap ditampilkan.' : '',
+      wifi: wifi.status === 'rejected' ? 'Pemindaian WiFi gagal. Periksa jaringan, lalu pindai lagi atau masukkan IP HP secara manual. Hasil sebelumnya tetap ditampilkan.' : '',
+    });
+    if (usb.status === 'fulfilled') {
+      const usbRes = usb.value;
       setHasAdb(!!usbRes.hasAdb);
       setUsbDevices(usbRes.devices || []);
+    }
+    if (wifi.status === 'fulfilled') {
+      const wifiRes = wifi.value;
       setLocalIps(wifiRes.localIps || []);
       setWifiDevices(wifiRes.devices || []);
-      if (!manualIp && wifiRes.localIps?.length > 0) {
+      if (wifiRes.localIps?.length > 0) {
         const parts = wifiRes.localIps[0].split('.');
         if (parts.length === 4) {
-          setManualIp(`${parts[0]}.${parts[1]}.${parts[2]}.`);
+          setManualIp(previous => previous || `${parts[0]}.${parts[1]}.${parts[2]}.`);
         }
       }
-    } catch {
-      setUsbDevices([]);
-      setWifiDevices([]);
-    } finally {
-      setScanning(false);
     }
+    setScanning(false);
   };
 
   useEffect(() => {
     if (platform === 'android') void scan();
+    return () => { scanGeneration.current++; };
   }, [platform]);
 
   const handleConnectUsb = async (dev: UsbDevice) => {
@@ -255,6 +262,7 @@ export const ConnectPage: React.FC<ConnectPageProps> = ({ onConnect, initialPlat
             {errorMsg}
           </div>
         )}
+        {scanErrors[method] && <p role="alert" className="mb-4 p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">{scanErrors[method]}</p>}
 
         {/* WiFi Mode */}
         {method === 'wifi' && (

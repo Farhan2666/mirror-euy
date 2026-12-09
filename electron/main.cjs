@@ -5,6 +5,7 @@ const os = require('os');
 const net = require('net');
 const { exec, execFile } = require('child_process');
 const { AirplayReceiver } = require('./airplay-receiver.cjs');
+const { identifyAndroidReceiver } = require('./android-discovery.cjs');
 
 let mainWindow = null;
 let powerSaveId = null;
@@ -324,13 +325,16 @@ ipcMain.handle('device:detect-wifi', async () => {
       const targetIp = `${subnet}.${i}`;
       if (localIps.includes(targetIp)) continue;
       probes.push(
-        probePort(targetIp, 8888, 350).then((open) => {
+        probePort(targetIp, 8888, 350).then(async (open) => {
           if (open) {
+            const receiver = await identifyAndroidReceiver(targetIp);
+            if (!receiver) return;
             foundDevices.push({
               id: `wifi_${targetIp}`,
-              name: `Android (${targetIp})`,
+              name: receiver.name,
               ip: targetIp,
               port: 8888,
+              protocolVersion: receiver.protocolVersion,
               type: 'WiFi',
               status: 'ready',
             });

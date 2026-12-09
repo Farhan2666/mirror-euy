@@ -10,6 +10,17 @@ Aplikasi Windows untuk menampilkan layar Android dan iPhone/iPad, mendengarkan a
 
 Koneksi USB membutuhkan ADB di PATH atau di `%USERPROFILE%\platform-tools\adb.exe`. Kontrol klik, geser, dan keyboard memakai ADB dan hanya diarahkan ke identitas perangkat Android yang dipilih. Koneksi WiFi tanpa identitas ADB tidak mengaktifkan kontrol perangkat lain.
 
+### Pembaruan Android 1.2.0
+
+- **Game** menggunakan target bitrate lebih rendah, keyframe lebih sering, dan batas antrean lebih kecil daripada preset **Layar HP**. Resolusi dan FPS tetap dapat dipilih sebelum memulai sesi.
+- Bitrate menurun saat koneksi kewalahan dan pulih bertahap saat lancar, apabila encoder HP mendukung perubahan bitrate saat berjalan. Frame yang sudah tidak relevan dilewati; pengiriman berikutnya menunggu keyframe lengkap agar gambar dapat pulih.
+- Izin audio diselesaikan sebelum dialog berbagi layar. Penolakan izin audio atau notifikasi tidak membatalkan mirroring video. Status server, video, audio, dan jumlah PC ditampilkan terpisah.
+- PC menampilkan target bitrate, FPS pengirim, serta jumlah frame/paket yang dilewati. FPS pada header PC menghitung gambar yang benar-benar ditampilkan. Status audio aktif berarti tangkapan telah dimulai; aplikasi sumber tetap dapat membatasi suara.
+- Koneksi yang terputus mencoba tersambung kembali hingga tiga kali dengan jeda 1, 2, dan 4 detik. USB memperbarui forwarding untuk perangkat yang dipilih. Berhenti dari HP atau kegagalan capture meminta pengguna memulai sesi kembali.
+- Pemindaian WiFi memeriksa metadata pengirim Mirror Euy. Kegagalan pemindaian USB tidak menghapus hasil WiFi, dan sebaliknya. Pemeriksaan metadata ini bukan autentikasi atau pairing Android.
+
+Pasang APK dan PC **1.2.0** bersama untuk memperoleh status serta deteksi heartbeat terbaru. Format video/audio sebelumnya tetap didukung; pengirim lama tidak dianggap putus hanya karena layarnya sedang diam. Rincian implementasi dan skenario pengujian tersedia di [streaming Android](docs/android-streaming.md).
+
 ## iPhone / iPad — AirPlay
 
 Gunakan installer Windows x64 yang dibangun dengan dukungan iPhone. Penerima AirPlay dan komponen media ikut disertakan; tidak perlu memasang aplikasi tambahan di iPhone atau Apple Bonjour.
@@ -64,10 +75,21 @@ npm run dist
 
 Hasil berada di `release/`. Runtime native beserta source/lisensinya diletakkan di `resources/airplay/win32-x64/` saat build, dan tidak disimpan sebagai binary dalam Git.
 
-Workflow Android menghasilkan APK debug untuk pengujian. Aplikasi PC versi ini memakai nomor versi **1.1.0**.
+Workflow Android menjalankan unit test lalu menghasilkan APK debug untuk pengujian. Versi Android dan PC pada pembaruan ini adalah **1.2.0**. Unduh artifact sesuai kebutuhan:
+
+| Artifact Actions | Isi |
+| --- | --- |
+| `mirror-euy-android-apk` | APK debug pengirim Android |
+| `mirror-euy-windows-installer` | Installer Windows x64 |
+| `mirror-euy-windows-portable` | Aplikasi PC portable Windows x64 |
+| `mirror-euy-airplay-sources` | Source komponen AirPlay beserta manifest |
+
+Installer dan portable dipisahkan agar tidak perlu mengunduh keduanya sekaligus. Source/lisensi AirPlay tetap disertakan dalam masing-masing paket PC.
 
 ## Pengujian
 
 Tes otomatis mencakup parser RTP, penggabungan H.264, pemulihan setelah kehilangan paket, konversi audio L16, relay UDP/WebSocket lokal, pairing endpoint, start/stop penerima, dan pembatasan kontrol ADB ke perangkat yang dipilih. Windows CI juga menjalankan decoder H.264 Electron dengan sampel Baseline/Main/High serta memeriksa runtime native yang sudah dipaketkan.
+
+Untuk Android, tes JVM memeriksa preset, kebijakan antrean, bitrate adaptif, parameter H.264, serta transport Java-WebSocket lokal. Tes PC memeriksa penemuan perangkat, timeout gambar pertama, heartbeat, batas percobaan ulang, pembatalan koneksi, dan kegagalan pemindaian secara terpisah. Tes otomatis belum menggantikan pengujian MediaProjection, encoder, izin, rotasi, dan audio pada HP fisik.
 
 Lihat [rancangan dan verifikasi iPhone](docs/iphone-airplay.md) untuk batas pengujian dan skenario uji perangkat.

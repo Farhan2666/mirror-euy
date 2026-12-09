@@ -42,6 +42,7 @@ async function startMain() {
       if (name === './airplay-receiver.cjs') return {
         AirplayReceiver: class { async stop() { receiverStops++; } },
       };
+      if (name === './android-discovery.cjs') return require('../electron/android-discovery.cjs');
       if (name === 'fs') return { existsSync: () => false };
       return require(name);
     },

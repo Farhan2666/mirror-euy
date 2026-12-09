@@ -15,6 +15,7 @@ function loadHandlers() {
         ipcMain: { on() {}, handle: (name, fn) => handlers.set(name, fn) },
       };
       if (name === './airplay-receiver.cjs') return { AirplayReceiver: class {} };
+      if (name === './android-discovery.cjs') return require('../electron/android-discovery.cjs');
       if (name === 'fs') return { existsSync: () => false };
       if (name === 'child_process') return {
         exec() { throw new Error('Controls must not use the shell'); },

@@ -11,8 +11,8 @@ android {
         applicationId = "com.mirroreuy.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.2.0"
     }
 
     buildTypes {
@@ -47,4 +47,5 @@ dependencies {
 
     // Embedded WebSocket server for streaming frames to PC
     implementation("org.java-websocket:Java-WebSocket:1.5.7")
+    testImplementation("junit:junit:4.13.2")
 }

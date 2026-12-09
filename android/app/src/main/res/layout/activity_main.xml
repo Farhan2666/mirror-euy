@@ -58,7 +58,7 @@
                 android:background="#1E4A5F"
                 android:paddingHorizontal="12dp"
                 android:paddingVertical="6dp"
-                android:text="OFFLINE"
+                android:text="@string/badge_offline"
                 android:textColor="#94B8C4"
                 android:textSize="11sp"
                 android:textStyle="bold" />
@@ -155,7 +155,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
-                android:text="Mode Tampilan"
+                android:text="Preset Streaming"
                 android:textColor="#E2F8F5"
                 android:textSize="13sp"
                 android:textStyle="bold" />
@@ -277,6 +277,14 @@
                     app:chipBackgroundColor="#0D2F3F"
                     app:chipStrokeColor="#1E4A5F" />
             </com.google.android.material.chip.ChipGroup>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="@string/capture_audio_permission_hint"
+                android:textColor="#94B8C4"
+                android:textSize="12sp" />
         </LinearLayout>
 
         <!-- Live Status Card -->
@@ -302,17 +310,64 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="Siap. Tekan Mulai Mirroring untuk membuka server."
+                android:accessibilityLiveRegion="polite"
+                android:text="@string/capture_ready_to_start"
                 android:textColor="#E2F8F5"
                 android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/tvServerStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="@string/status_server_stopped"
+                android:textColor="#94B8C4"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/tvVideoStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="5dp"
+                android:text="@string/status_video_stopped"
+                android:textColor="#94B8C4"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/tvAudioStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="5dp"
+                android:text="@string/status_audio_optional"
+                android:textColor="#94B8C4"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/tvClientStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="5dp"
+                android:text="PC terhubung: 0"
+                android:textColor="#94B8C4"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/tvErrorStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:accessibilityLiveRegion="polite"
+                android:textColor="#FECACA"
+                android:textSize="13sp"
+                android:visibility="gone" />
 
             <TextView
                 android:id="@+id/tvMetrics"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
+                android:layout_marginTop="10dp"
                 android:fontFamily="monospace"
-                android:text="PC Terhubung: 0 | FPS: 0"
+                android:text="@string/status_settings_idle"
                 android:textColor="#94B8C4"
                 android:textSize="12sp" />
         </LinearLayout>
@@ -323,7 +378,7 @@
             android:layout_width="match_parent"
             android:layout_height="54dp"
             android:backgroundTint="#14B8A6"
-            android:text="Mulai Mirroring"
+            android:text="@string/capture_start_button"
             android:textColor="#0D2F3F"
             android:textSize="15sp"
             android:textStyle="bold" />
