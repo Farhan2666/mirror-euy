@@ -40,6 +40,23 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Setup Python for Windows icon
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Generate and verify true-color Windows icon
+        run: |
+          python -m pip install --disable-pip-version-check Pillow==11.3.0
+          python scripts/generate_windows_icon.py --source public/logo.png --dest public/icon.ico
+
+      - name: Upload corrected Windows icon
+        uses: actions/upload-artifact@v4
+        with:
+          name: mirror-euy-windows-icon
+          path: public/icon.ico
+          if-no-files-found: error
+
       - name: Test receiver and application logic
         run: npm test
 

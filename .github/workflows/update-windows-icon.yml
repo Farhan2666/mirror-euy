@@ -1,0 +1,39 @@
+name: Persist corrected Windows icon asset
+
+on:
+  push:
+    branches: ['codex/windows-icon-fix']
+    paths:
+      - 'scripts/generate_windows_icon.py'
+      - '.github/workflows/update-windows-icon.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  update-windows-icon:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout icon-fix branch
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Generate corrected ICO from canonical logo
+        run: |
+          python -m pip install --disable-pip-version-check Pillow==11.3.0
+          python scripts/generate_windows_icon.py --source public/logo.png --dest public/icon.ico
+
+      - name: Commit generated ICO back to this branch
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add public/icon.ico
+          if ! git diff --cached --quiet; then
+            git commit -m 'fix(windows): persist valid 32-bit multi-size icon'
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
