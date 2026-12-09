@@ -270,7 +270,19 @@ class H264Depacketizer {
       return;
     }
     const chunks = [];
-    for (const nal of [...prefix, ...frame.nals]) chunks.push(ANNEX_B_START_CODE, nal);
+    // H.264 7.4.1.2.3 requires an AUD, when present, to remain the first
+    // NAL of its access unit. Cached parameter sets belong after that AUD.
+    const insertion = (frame.nals[0][0] & 0x1f) === 9 ? 1 : 0;
+    const nals = [...frame.nals];
+    for (const nal of prefix) {
+      let index = insertion;
+      // A missing PPS follows existing SPS and SPS extension NALs.
+      if ((nal[0] & 0x1f) === 8) {
+        while (index < nals.length && [7, 13].includes(nals[index][0] & 0x1f)) index++;
+      }
+      nals.splice(index, 0, nal);
+    }
+    for (const nal of nals) chunks.push(ANNEX_B_START_CODE, nal);
     this._waitingForKeyframe = false;
     this.onFrame({
       data: Buffer.concat(chunks, bytes),

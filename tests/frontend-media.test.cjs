@@ -85,6 +85,32 @@ test('Annex-B inspection derives High profile codec and identifies IDR instead o
   assert.equal(inspectH264AccessUnit(new Uint8Array([0x65, 1, 2])).nals.length, 0);
 });
 
+test('key access units keep AUD first and reuse in-band SPS/PPS without duplication', async () => {
+  const harness = makeDecoder();
+  const accessUnit = join(nal(0x09, 0xf0), sps, pps, nal(0x06, 0x80), nal(0x65, 7));
+  harness.decoder.push(accessUnit);
+  await tick();
+  assert.deepEqual(harness.decoded[0].data, accessUnit);
+  assert.deepEqual(inspectH264AccessUnit(harness.decoded[0].data).nals.map(nal => nal[0] & 31), [9, 7, 8, 6, 5]);
+  harness.decoder.close();
+});
+
+test('cached parameter sets are restored after AUD and before SEI/slices on a reset', async () => {
+  const harness = makeDecoder();
+  harness.decoder.push(key(0));
+  await tick();
+  harness.decoder.reset();
+  harness.decoder.push(join(nal(0x09, 0xf0), sps, nal(0x06, 0x80), nal(0x65, 1)));
+  assert.deepEqual(inspectH264AccessUnit(harness.decoded[1].data).nals.map(nal => nal[0] & 31), [9, 7, 8, 6, 5]);
+  harness.decoder.reset();
+  harness.decoder.push(join(nal(0x09, 0xf0), nal(0x65, 2)));
+  assert.deepEqual(inspectH264AccessUnit(harness.decoded[2].data).nals.map(nal => nal[0] & 31), [9, 7, 8, 5]);
+  harness.decoder.reset();
+  harness.decoder.push(join(sps, pps, nal(0x09, 0xf0), nal(0x65, 3)));
+  assert.deepEqual(inspectH264AccessUnit(harness.decoded[3].data).nals.map(nal => nal[0] & 31), [9, 7, 8, 5]);
+  harness.decoder.close();
+});
+
 test('a full cached 120-frame GOP survives async codec negotiation and drains in order with native queue <= 6', async () => {
   const harness = makeDecoder({ deferSupport: true });
   harness.decoder.push(key(0));

@@ -42,6 +42,12 @@ jobs:
       - name: Test receiver and application logic
         run: npm test
 
+      - name: Build Web App
+        run: npm run build
+
+      - name: Verify iPhone H.264 profiles in Electron
+        run: node scripts/smoke-electron-media.cjs
+
       - name: Install native AirPlay build dependencies
         uses: msys2/setup-msys2@v2
         with:
@@ -66,12 +72,6 @@ jobs:
       - name: Build and verify bundled AirPlay receiver
         shell: msys2 {0}
         run: bash scripts/build-airplay-windows.sh
-
-      - name: Build Web App
-        run: npm run build
-
-      - name: Verify iPhone H.264 profiles in Electron
-        run: node scripts/smoke-electron-media.cjs
 
       - name: Build Windows Executable (.exe)
         run: npx --no-install electron-builder --win --x64 --publish never

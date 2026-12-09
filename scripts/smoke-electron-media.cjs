@@ -26,13 +26,41 @@ async function inElectron() {
     await app.whenReady();
     window = new BrowserWindow({ show: false, width: 160, height: 160,
       webPreferences: { contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
+    window.webContents.on('console-message', (_event, _level, message) => console.log(`[codec renderer] ${message}`));
     await window.loadFile(path.join(path.dirname(payloadPath), 'index.html'));
     await window.webContents.executeJavaScript(payload.bundle);
     for (const sample of payload.samples) {
       const result = await window.webContents.executeJavaScript(`new Promise((resolve, reject) => {
         const sample = ${JSON.stringify(sample)};
         let decoder;
-        const timeout = setTimeout(() => { decoder?.close(); reject(new Error('No decoded frame for ' + sample.profile)); }, 10000);
+        const trace = { inputs: 0, outputs: 0, queue: 0, waiting: 0, resync: 0, errors: [], support: null };
+        class ObservedDecoder {
+          static async isConfigSupported(config) {
+            const support = await VideoDecoder.isConfigSupported(config);
+            trace.support = support;
+            return support;
+          }
+          constructor(callbacks) {
+            const native = new VideoDecoder({
+              output(frame) { trace.outputs++; callbacks.output(frame); },
+              error(error) { trace.errors.push({ name: error.name, message: error.message }); callbacks.error(error); }
+            });
+            const decode = native.decode.bind(native);
+            native.decode = chunk => {
+              trace.inputs++;
+              try { decode(chunk); trace.queue = native.decodeQueueSize; }
+              catch (error) { trace.errors.push({ name: error.name, message: error.message, synchronous: true }); throw error; }
+            };
+            native.addEventListener('dequeue', () => { trace.queue = native.decodeQueueSize; });
+            return native;
+          }
+        }
+        const timeout = setTimeout(() => {
+          trace.pending = decoder?.pending.length;
+          trace.waitingForKey = decoder?.waitingForKey;
+          decoder?.close();
+          reject(new Error('No decoded frame for ' + sample.profile + ': ' + JSON.stringify(trace)));
+        }, 10000);
         decoder = new MirrorEuyH264.NativeH264Decoder({
           output(frame) {
             const size = {width: frame.displayWidth, height: frame.displayHeight};
@@ -40,8 +68,10 @@ async function inElectron() {
             queueMicrotask(() => decoder.close());
             resolve(size);
           },
-          error(message) { clearTimeout(timeout); reject(new Error(message)); }
-        });
+          error(message) { clearTimeout(timeout); reject(new Error(message + ': ' + JSON.stringify(trace))); },
+          waiting() { trace.waiting++; },
+          resync() { trace.resync++; }
+        }, { Decoder: ObservedDecoder, Chunk: EncodedVideoChunk, now: () => performance.now() });
         for (const encoded of sample.units) decoder.push(Uint8Array.from(atob(encoded), c => c.charCodeAt(0)));
       })`);
       if (result.width !== 64 || result.height !== 96) throw new Error(`Unexpected decoded dimensions: ${JSON.stringify(result)}`);

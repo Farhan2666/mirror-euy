@@ -38,17 +38,30 @@ function sameBytes(a: Uint8Array | null, b: Uint8Array): boolean {
   return !!a && a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
-function withParameterSets(bytes: Uint8Array, sps: Uint8Array, pps: Uint8Array | null): Uint8Array {
-  const output = new Uint8Array(4 + sps.length + (pps ? 4 + pps.length : 0) + bytes.length);
+function withParameterSets(accessUnit: H264AccessUnit, sps: Uint8Array, pps: Uint8Array | null): Uint8Array {
+  const nals = [...accessUnit.nals];
+  // H.264 7.4.1.2.3 requires an AUD, when present, to be the first NAL.
+  // Reuse in-band parameter sets; blindly prepending the cache puts them before
+  // the AUD and turns an otherwise valid access unit into a malformed one.
+  const delimiterIndex = nals.findIndex(nal => (nal[0] & 31) === 9);
+  if (delimiterIndex > 0) nals.unshift(...nals.splice(delimiterIndex, 1));
+  const parameterStart = (nals[0]?.[0] & 31) === 9 ? 1 : 0;
+  if (!accessUnit.sps) nals.splice(parameterStart, 0, sps);
+  if (!accessUnit.pps && pps) {
+    // Keep a cached PPS after any SPS (and its optional extension), before the
+    // SEI/slice data that may reference it.
+    let index = parameterStart;
+    while (index < nals.length && [7, 13].includes(nals[index][0] & 31)) index++;
+    nals.splice(index, 0, pps);
+  }
+  const output = new Uint8Array(nals.reduce((length, nal) => length + 4 + nal.length, 0));
   let offset = 0;
-  for (const nal of [sps, pps]) {
-    if (!nal) continue;
+  for (const nal of nals) {
     output.set([0, 0, 0, 1], offset);
     offset += 4;
     output.set(nal, offset);
     offset += nal.length;
   }
-  output.set(bytes, offset);
   return output;
 }
 
@@ -113,7 +126,7 @@ export class NativeH264Decoder {
     if (this.waitingForKey && !accessUnit.key) return;
     if (accessUnit.key) this.waitingForKey = false;
     const frame = {
-      bytes: accessUnit.key ? withParameterSets(bytes, this.sps, this.pps) : new Uint8Array(bytes),
+      bytes: accessUnit.key ? withParameterSets(accessUnit, this.sps, this.pps) : new Uint8Array(bytes),
       key: accessUnit.key,
     };
 

@@ -139,6 +139,22 @@ test('STAP-A handles parameter sets and IDR in their original order', () => {
   assert.equal(frames[0].codec, 'avc1.42E01F');
 });
 
+test('cached parameter sets follow the leading AUD and do not duplicate sets already in the access unit', () => {
+  const { depacketizer, frames } = receiver();
+  const aud = Buffer.from([0x09, 0xf0]);
+  const sei = Buffer.from([0x06, 0x80]);
+  depacketizer.push(rtp(stap(SPS, PPS, IDR), { sequence: 1, timestamp: 1 }));
+  depacketizer.push(rtp(stap(aud, sei, IDR), { sequence: 2, timestamp: 2 }));
+  assert.deepEqual(frames[1].data, annex(aud, SPS, PPS, sei, IDR));
+  depacketizer.push(rtp(stap(aud, SPS, PPS, IDR), { sequence: 3, timestamp: 3 }));
+  assert.deepEqual(frames[2].data, annex(aud, SPS, PPS, IDR));
+  depacketizer.push(rtp(stap(aud, SPS, IDR), { sequence: 4, timestamp: 4 }));
+  assert.deepEqual(frames[3].data, annex(aud, SPS, PPS, IDR));
+  const spsExtension = Buffer.from([0x6d, 0x80]);
+  depacketizer.push(rtp(stap(aud, SPS, spsExtension, sei, IDR), { sequence: 5, timestamp: 5 }));
+  assert.deepEqual(frames[4].data, annex(aud, SPS, spsExtension, PPS, sei, IDR));
+});
+
 test('STAP-A validation is atomic and rejects nested, zero-length and truncated units', () => {
   const malformed = [
     Buffer.from([0x78]),
