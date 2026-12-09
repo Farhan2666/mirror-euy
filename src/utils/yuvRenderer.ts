@@ -16,9 +16,6 @@ export class YuvWebGLRenderer {
   private imageTex: WebGLTexture | null = null;
   private overlayTex: WebGLTexture | null = null;
   private activeProgram: RenderProgram | null = null;
-  // Keep YUV texture storage until the video dimensions actually change.
-  private textureWidth = 0;
-  private textureHeight = 0;
   private sourceWidth = 0;
   private sourceHeight = 0;
   private rotation = 0;
@@ -158,18 +155,15 @@ export class YuvWebGLRenderer {
     const uvH = height >> 1;
     const uvSize = uvW * uvH;
     if (width < 2 || height < 2 || yuv.byteLength < ySize + uvSize * 2) throw new Error('Frame video Android tidak lengkap.');
-    const reuse = this.textureWidth === width && this.textureHeight === height;
-    const upload = (unit: number, texture: WebGLTexture, w: number, h: number, plane: Uint8Array) => {
-      gl.activeTexture(gl.TEXTURE0 + unit);
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      if (reuse) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.LUMINANCE, gl.UNSIGNED_BYTE, plane);
-      else gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, w, h, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, plane);
-    };
-    upload(0, this.yTex, width, height, yuv.subarray(0, ySize));
-    upload(1, this.uTex, uvW, uvH, yuv.subarray(ySize, ySize + uvSize));
-    upload(2, this.vTex, uvW, uvH, yuv.subarray(ySize + uvSize, ySize + uvSize * 2));
-    this.textureWidth = width;
-    this.textureHeight = height;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.yTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, width, height, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, yuv.subarray(0, ySize));
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.uTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, uvW, uvH, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, yuv.subarray(ySize, ySize + uvSize));
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.vTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, uvW, uvH, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, yuv.subarray(ySize + uvSize, ySize + uvSize * 2));
     this.sourceWidth = width;
     this.sourceHeight = height;
     this.frameType = 'yuv';

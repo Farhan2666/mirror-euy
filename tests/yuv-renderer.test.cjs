@@ -28,8 +28,7 @@ function fixture() {
     useProgram(value) { program = value; },
     activeTexture(value) { unit = value; },
     bindTexture(_target, value) { bindings.set(unit, value); },
-    texImage2D(...args) { uploads.push({ unit, args, kind: 'allocate' }); },
-    texSubImage2D(...args) { uploads.push({ unit, args, kind: 'update' }); },
+    texImage2D(...args) { uploads.push({ unit, args }); },
     uniform1i(location, value) { uniforms.set(location, value); },
     uniformMatrix2fv(location, transpose, value) { assert.equal(transpose, false); uniforms.set(location, Array.from(value)); },
     enable(value) { if (value === gl.BLEND) blend = true; },
@@ -52,37 +51,15 @@ function fixture() {
 
 const yuv = () => new Uint8Array(8 * 4 * 3 / 2).fill(128);
 
-test('60 frames reuse YUV textures while uploading every plane per picture', () => {
+test('60 Android frames render directly with one draw and three I420 uploads per frame', () => {
   const h = fixture();
-  for (let i = 0; i < 60; i++) h.renderer.render(yuv(), 8, 4);
+  for (let frame = 0; frame < 60; frame++) h.renderer.render(yuv(), 8, 4);
   assert.equal(h.draws.length, 60);
   assert.equal(h.uploads.length, 180);
-  const allocations = h.uploads.filter(x => x.kind === 'allocate');
-  const updates = h.uploads.filter(x => x.kind === 'update');
-  assert.equal(allocations.length, 3, 'allocate once per plane, not per frame');
-  assert.equal(updates.length, 177, 'update every plane on every subsequent frame');
-  assert.ok(allocations.every(x => x.args[2] === h.gl.LUMINANCE));
-  assert.ok(updates.every(x => x.args[6] === h.gl.LUMINANCE));
-  assert.deepEqual(allocations.map(x => [x.args[3], x.args[4], x.args.at(-1).length]), [[8, 4, 32], [4, 2, 8], [4, 2, 8]]);
+  assert.ok(h.uploads.every(({ args }) => args[2] === h.gl.LUMINANCE));
   assert.ok(h.draws.every(draw => !draw.blend));
   assert.deepEqual([h.canvas.width, h.canvas.height], [8, 4]);
-});
-
-test('resolution changes reallocate planes; a JPEG interlude does not', () => {
-  const h = fixture();
-  h.renderer.render(yuv(), 8, 4);
-  h.renderer.render(new Uint8Array(16 * 8 * 3 / 2), 16, 8);
-  h.renderer.render(new Uint8Array(16 * 8 * 3 / 2).fill(64), 16, 8);
-  const allocations = () => h.uploads.filter(x => x.kind === 'allocate' && x.args[2] === h.gl.LUMINANCE);
-  const updates = () => h.uploads.filter(x => x.kind === 'update');
-  assert.equal(allocations().length, 6);
-  assert.equal(updates().length, 3);
-  h.renderer.renderImage({ width: 16, height: 8 }, 16, 8);
-  h.renderer.render(new Uint8Array(16 * 8 * 3 / 2).fill(128), 16, 8);
-  assert.equal(allocations().length, 6);
-  assert.equal(updates().length, 6);
-  h.renderer.render(yuv(), 8, 4);
-  assert.equal(allocations().length, 9);
+  assert.deepEqual(h.uploads.slice(0, 3).map(({ args }) => [args[3], args[4], args.at(-1).length]), [[8, 4, 32], [4, 2, 8], [4, 2, 8]]);
 });
 
 test('quarter-turn redraws use retained GPU textures and preserve the same capture canvas', () => {
