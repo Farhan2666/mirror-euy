@@ -46,6 +46,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
   const [sourceUrl, setSourceUrl] = useState(session.wsUrl);
   const [retry, setRetry] = useState(0);
   const [fps, setFps] = useState(0);
+  const [androidPipelineFps, setAndroidPipelineFps] = useState({ received: 0, decoded: 0 });
   const [senderStatus, setSenderStatus] = useState<AndroidSenderStatus | null>(null);
   const [isMuted, setIsMuted] = useState(false);
   const [audioUnlocked, setAudioUnlocked] = useState(false);
@@ -78,6 +79,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
   const dragRef = useRef<{ x: number; y: number; nx: number; ny: number; time: number } | null>(null);
   const lastWheelRef = useRef(0);
   const frameStatsRef = useRef({ count: 0, start: performance.now() });
+  const androidPipelineCountsRef = useRef({ received: 0, decoded: 0 });
   const audioCtxRef = useRef<AudioContext | null>(null);
   const audioDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const monitorGainRef = useRef<GainNode | null>(null);
@@ -264,9 +266,14 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
       const stats = frameStatsRef.current;
       setFps(Math.round(stats.count * 1000 / Math.max(1, now - stats.start)));
       frameStatsRef.current = { count: 0, start: now };
+      if (directAndroidCanvas) {
+        const counts = androidPipelineCountsRef.current;
+        setAndroidPipelineFps({ received: counts.received, decoded: counts.decoded });
+        androidPipelineCountsRef.current = { received: 0, decoded: 0 };
+      }
     }, 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [directAndroidCanvas]);
 
   const redrawLastFrame = useCallback(() => {
     const renderer = androidRendererRef.current;
@@ -345,6 +352,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
             if (startupOverflow) androidConnection?.requestResync();
             startupOverflow = false;
           } else if (message.type === 'pictureReady') {
+            androidPipelineCountsRef.current.decoded++;
             try {
               drawAndroidFrame(new Uint8Array(message.data), message.width, message.height);
             } catch (error) { fail(error instanceof Error ? error.message : 'Gagal menampilkan video Android.'); }
@@ -376,6 +384,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
       if (packet.length < 2) return;
       if (packet[0] === 0x02) playPcmAudio(packet.subarray(1));
       else if (packet[0] === 0x03) {
+        if (session.platform === 'android') androidPipelineCountsRef.current.received++;
         if (nativeDecoder) nativeDecoder.push(packet.subarray(1));
         else if (workerReady) sendToWorker(packet.subarray(1));
         else if (queuedNals.length < 30) queuedNals.push(new Uint8Array(packet.subarray(1)));
@@ -430,6 +439,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
               if (next !== 'error') setSenderStatus(null);
             }
             frameStatsRef.current = { count: 0, start: performance.now() };
+            androidPipelineCountsRef.current = { received: 0, decoded: 0 };
           },
           onOpen: startAndroidWorker,
           onData: receiveData,
@@ -615,7 +625,10 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
         <aside className={`${hideChrome ? 'hidden' : 'flex'} w-56 flex-col gap-2.5 p-4 border-l border-brand-navy-border bg-brand-navy-light shrink-0 overflow-y-auto`}>
           {session.platform === 'android' && senderStatus && <section aria-label="Status pengirim Android" className="rounded-xl p-3 border border-brand-navy-border bg-brand-navy text-xs space-y-1.5">
             <p className="font-semibold text-brand-cyan">HP · {senderStatus.preset === 'game' ? 'Game' : 'Seimbang'}</p>
-            <p className="text-[#94B8C4]">{senderStatus.fps} / {senderStatus.targetFps} FPS · {(senderStatus.bitrateBps / 1_000_000).toFixed(1)} Mbps target</p>
+            <p className="text-[#94B8C4]">{senderStatus.fps} / {senderStatus.targetFps} FPS HP · {(senderStatus.bitrateBps / 1_000_000).toFixed(1)} Mbps target</p>
+            <p className="text-[#94B8C4]" title="Frame H.264 yang diterima, hasil decoder worker, dan frame yang tampil per detik. Hitungan bisa berbeda sedikit karena waktu sampling tidak sinkron.">
+              PC: masuk {androidPipelineFps.received} · decode {androidPipelineFps.decoded} · tampil {fps} FPS
+            </p>
             <p>Audio HP: {{ active: 'tangkapan aktif', starting: 'menyiapkan', stopped: 'berhenti', permission_denied: 'izin belum diberikan', unsupported: 'belum didukung', error: 'gagal dimulai' }[senderStatus.audioStatus]}</p>
             {senderStatus.audioMessage && <p className="text-[#94B8C4]">{senderStatus.audioMessage}</p>}
             <p className="text-[#94B8C4]" title="Total frame/paket yang dilewati pengirim untuk seluruh koneksi selama sesi ini.">Dilewati: {senderStatus.droppedVideoFrames} video · {senderStatus.droppedAudioPackets} audio</p>

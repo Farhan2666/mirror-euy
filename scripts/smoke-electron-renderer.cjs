@@ -60,6 +60,15 @@ async function checkInBrowser() {
   const originalPixels = topDownPixels(reference);
   renderer.render(yuv, width, height);
   samePixels(topDownPixels(canvas), originalPixels, 'Original Android color/orientation');
+  // Render a different frame of identical size to validate texSubImage2D pixels.
+  const changed = fixture(width, height);
+  changed.fill(210, 0, width * height);
+  oldRenderer.render(changed, width, height);
+  renderer.render(changed, width, height);
+  samePixels(topDownPixels(canvas), topDownPixels(reference), 'Same-size YUV plane update');
+  oldRenderer.render(yuv, width, height);
+  renderer.render(yuv, width, height);
+  samePixels(topDownPixels(canvas), originalPixels, 'Restored YUV plane update');
   for (const rotation of [90, 180, 270, 0]) {
     renderer.redraw(rotation);
     check(canvas.width === (rotation % 180 ? height : width), `Wrong width at ${rotation} degrees`);
@@ -133,13 +142,16 @@ async function checkInBrowser() {
   // measure queued JavaScript calls. The copy path includes its drawImage call;
   // browser compositing, decoding, USB/WiFi and capture are outside this test.
   const timings = [];
-  const modes = ['original-1.0-direct-webgl', '1.2.1-webgl-to-2d', 'restored-direct-webgl'];
+  const modes = ['original-1.0-direct-webgl', '1.2.1-webgl-to-2d', 'baseline-1.2.2-direct-webgl', 'texture-reuse-direct-webgl'];
   for (const [frameWidth, frameHeight] of [[1280, 720], [1920, 1080]]) {
     const frame = fixture(frameWidth, frameHeight);
     for (const mode of modes) {
       const target = document.createElement('canvas');
       document.body.appendChild(target);
-      const draw = mode === 'restored-direct-webgl' ? new CurrentAndroidRenderer.YuvWebGLRenderer(target) : new OriginalAndroidRenderer.YuvWebGLRenderer(target);
+      const Renderer = mode === 'texture-reuse-direct-webgl' ? CurrentAndroidRenderer.YuvWebGLRenderer
+        : mode === 'baseline-1.2.2-direct-webgl' ? BaselineAndroidRenderer.YuvWebGLRenderer
+        : OriginalAndroidRenderer.YuvWebGLRenderer;
+      const draw = new Renderer(target);
       const targetGl = target.getContext('webgl');
       const output = mode === '1.2.1-webgl-to-2d' ? document.createElement('canvas') : null;
       if (output) { output.width = frameWidth; output.height = frameHeight; document.body.appendChild(output); }
@@ -196,6 +208,7 @@ function launchSmoke() {
   try {
     const bundles = [
       ['tests/fixtures/yuv-renderer-1.0.ts', 'OriginalAndroidRenderer'],
+      ['tests/fixtures/yuv-renderer-1.2.2.ts', 'BaselineAndroidRenderer'],
       ['src/utils/yuvRenderer.ts', 'CurrentAndroidRenderer'],
     ].map(([file, globalName]) => buildSync({ entryPoints: [path.join(__dirname, '..', file)],
       bundle: true, write: false, format: 'iife', globalName, platform: 'browser' }).outputFiles[0].text);
