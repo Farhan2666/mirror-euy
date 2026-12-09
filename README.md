@@ -10,16 +10,27 @@ Aplikasi Windows untuk menampilkan layar Android dan iPhone/iPad, mendengarkan a
 
 Koneksi USB membutuhkan ADB di PATH atau di `%USERPROFILE%\platform-tools\adb.exe`. Kontrol klik, geser, dan keyboard memakai ADB dan hanya diarahkan ke identitas perangkat Android yang dipilih. Koneksi WiFi tanpa identitas ADB tidak mengaktifkan kontrol perangkat lain.
 
-### Pembaruan Android 1.2.0
+### Perbaikan latency 1.2.1
 
-- **Game** menggunakan target bitrate lebih rendah, keyframe lebih sering, dan batas antrean lebih kecil daripada preset **Layar HP**. Resolusi dan FPS tetap dapat dipilih sebelum memulai sesi.
-- Bitrate menurun saat koneksi kewalahan dan pulih bertahap saat lancar, apabila encoder HP mendukung perubahan bitrate saat berjalan. Frame yang sudah tidak relevan dilewati; pengiriman berikutnya menunggu keyframe lengkap agar gambar dapat pulih.
+Versi 1.2.0 memperkenalkan aturan antrean yang terlalu agresif: satu keyframe besar dapat membuat delta berikutnya dibuang, kemudian pengirim menunggu keyframe lagi meskipun antrean sudah kosong. Regresi ini direproduksi pada koneksi TCP dengan penerima yang berhenti membaca sebentar.
+
+- Frame lanjutan sekarang tetap dikirim selama muat dalam batas antrean 2 MiB. Ambang lunak dipakai untuk mendeteksi tekanan yang bertahan, bukan langsung memutus rangkaian video pada lonjakan singkat.
+- Bitrate baru diturunkan setelah tekanan antrean bertahan setidaknya satu detik. Burst keyframe singkat juga tidak otomatis membuang audio dan heartbeat.
+- PC memakai kembali canvas sumber Android sebagai gambar terakhir, menghilangkan satu salinan gambar penuh setiap frame. Sumber iPhone/JPEG tetap disalin sebelum ditutup.
+- PC tidak lagi meminta reset gambar tambahan saat metadata/decoder baru siap. Pemulihan tetap diminta bila antrean startup benar-benar meluap atau gambar pertama belum muncul setelah tiga detik.
+
+Perbaikan ini mengatasi kasus yang direproduksi, tetapi belum merupakan pengukuran latency dari layar HP ke layar PC pada perangkat fisik.
+
+### Fitur Android
+
+- **Game** menggunakan target bitrate lebih rendah, keyframe lebih sering, dan ambang deteksi tekanan antrean lebih kecil daripada preset **Layar HP**. Resolusi dan FPS tetap dapat dipilih sebelum memulai sesi.
+- Bitrate menurun saat antrean terus tertekan dan pulih bertahap saat lancar, apabila encoder HP mendukung perubahan bitrate saat berjalan. Jika batas antrean benar-benar tercapai dan video harus dilewati, pengiriman berikutnya menunggu keyframe lengkap agar gambar dapat pulih.
 - Izin audio diselesaikan sebelum dialog berbagi layar. Penolakan izin audio atau notifikasi tidak membatalkan mirroring video. Status server, video, audio, dan jumlah PC ditampilkan terpisah.
 - PC menampilkan target bitrate, FPS pengirim, serta jumlah frame/paket yang dilewati. FPS pada header PC menghitung gambar yang benar-benar ditampilkan. Status audio aktif berarti tangkapan telah dimulai; aplikasi sumber tetap dapat membatasi suara.
 - Koneksi yang terputus mencoba tersambung kembali hingga tiga kali dengan jeda 1, 2, dan 4 detik. USB memperbarui forwarding untuk perangkat yang dipilih. Berhenti dari HP atau kegagalan capture meminta pengguna memulai sesi kembali.
 - Pemindaian WiFi memeriksa metadata pengirim Mirror Euy. Kegagalan pemindaian USB tidak menghapus hasil WiFi, dan sebaliknya. Pemeriksaan metadata ini bukan autentikasi atau pairing Android.
 
-Pasang APK dan PC **1.2.0** bersama untuk memperoleh status serta deteksi heartbeat terbaru. Format video/audio sebelumnya tetap didukung; pengirim lama tidak dianggap putus hanya karena layarnya sedang diam. Rincian implementasi dan skenario pengujian tersedia di [streaming Android](docs/android-streaming.md).
+Pasang APK dan PC **1.2.1** bersama untuk memperoleh perbaikan pengiriman dan penggambaran video terbaru. Format video/audio sebelumnya tetap didukung; pengirim lama tidak dianggap putus hanya karena layarnya sedang diam. Rincian implementasi dan skenario pengujian tersedia di [streaming Android](docs/android-streaming.md).
 
 ## iPhone / iPad — AirPlay
 
@@ -75,7 +86,7 @@ npm run dist
 
 Hasil berada di `release/`. Runtime native beserta source/lisensinya diletakkan di `resources/airplay/win32-x64/` saat build, dan tidak disimpan sebagai binary dalam Git.
 
-Workflow Android menjalankan unit test lalu menghasilkan APK debug untuk pengujian. Versi Android dan PC pada pembaruan ini adalah **1.2.0**. Unduh artifact sesuai kebutuhan:
+Workflow Android menjalankan unit test lalu menghasilkan APK debug untuk pengujian. Versi Android dan PC pada pembaruan ini adalah **1.2.1**. Unduh artifact sesuai kebutuhan:
 
 | Artifact Actions | Isi |
 | --- | --- |
@@ -90,6 +101,6 @@ Installer dan portable dipisahkan agar tidak perlu mengunduh keduanya sekaligus.
 
 Tes otomatis mencakup parser RTP, penggabungan H.264, pemulihan setelah kehilangan paket, konversi audio L16, relay UDP/WebSocket lokal, pairing endpoint, start/stop penerima, dan pembatasan kontrol ADB ke perangkat yang dipilih. Windows CI juga menjalankan decoder H.264 Electron dengan sampel Baseline/Main/High serta memeriksa runtime native yang sudah dipaketkan.
 
-Untuk Android, tes JVM memeriksa preset, kebijakan antrean, bitrate adaptif, parameter H.264, serta transport Java-WebSocket lokal. Tes PC memeriksa penemuan perangkat, timeout gambar pertama, heartbeat, batas percobaan ulang, pembatalan koneksi, dan kegagalan pemindaian secara terpisah. Tes otomatis belum menggantikan pengujian MediaProjection, encoder, izin, rotasi, dan audio pada HP fisik.
+Untuk Android, tes JVM memeriksa preset, kebijakan antrean, bitrate adaptif, parameter H.264, serta transport Java-WebSocket lokal. Regresi tambahan memastikan keyframe besar dan delta berikutnya tetap utuh setelah pembaca berhenti sebentar. Tes PC memeriksa kepemilikan cache gambar, penemuan perangkat, timeout gambar pertama, heartbeat, batas percobaan ulang, pembatalan koneksi, dan kegagalan pemindaian secara terpisah. Tes otomatis belum menggantikan pengujian MediaProjection, encoder, izin, rotasi, dan audio pada HP fisik.
 
 Lihat [rancangan dan verifikasi iPhone](docs/iphone-airplay.md) untuk batas pengujian dan skenario uji perangkat.

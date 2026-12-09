@@ -9,6 +9,19 @@ import org.junit.Test
 class StreamPolicyTest {
     private val preset = StreamPreset.forSettings("balanced", 720, 60)
 
+    @Test fun aShortIdrBurstDoesNotDiscardTheFollowingHealthyDeltaChain() {
+        val policy = ClientBackpressure(preset)
+        val keyBytes = 512 * 1024
+        assertEquals(MediaDecision.SEND, policy.videoDecision(0, keyBytes, true, 0))
+        // A short TCP write delay still retains the admitted IDR's capacity.
+        assertEquals(MediaDecision.SEND, policy.videoDecision(keyBytes + 10L, 16 * 1024, false, 33))
+        for (frame in 1..10) {
+            assertEquals(MediaDecision.SEND, policy.videoDecision(0, 16 * 1024, false, 62L + frame * 16))
+        }
+        assertFalse(policy.waitingForKeyframe)
+        assertEquals(0L, policy.droppedVideoFrames)
+    }
+
     @Test fun presetsHaveDifferentEncoderTargetsAndBoundedFrameRateScaling() {
         for (edge in listOf(480, 720, 1080)) {
             for (fps in listOf(-1, 15, 30, 60, 1000)) {
@@ -24,7 +37,7 @@ class StreamPolicyTest {
                     assertTrue(value.initialBitrateBps in value.minBitrateBps..value.maxBitrateBps)
                     assertTrue(value.resumeQueueBytes < value.videoQueueBytes)
                     assertTrue(value.videoQueueBytes < value.audioQueueBytes)
-                    assertTrue(value.audioQueueBytes < value.maxQueuedBytes)
+                    assertEquals(value.maxQueuedBytes, value.audioQueueBytes)
                     assertTrue(value.maxMediaPacketBytes + 10L <= value.maxQueuedBytes)
                 }
             }
@@ -41,7 +54,7 @@ class StreamPolicyTest {
         assertEquals(MediaDecision.SEND, policy.videoDecision(0, 1000, true, 1))
         assertFalse(policy.waitingForKeyframe)
         assertEquals(MediaDecision.SEND, policy.videoDecision(0, 1000, false, 2))
-        assertEquals(MediaDecision.DROP, policy.videoDecision(preset.videoQueueBytes, 1000, false, 3))
+        assertEquals(MediaDecision.DROP, policy.videoDecision(preset.maxQueuedBytes - 500, 1000, false, 3))
         assertTrue(policy.waitingForKeyframe)
         assertEquals(MediaDecision.DROP, policy.videoDecision(0, 1000, false, 4))
         assertEquals(MediaDecision.DROP, policy.videoDecision(preset.resumeQueueBytes + 1, 1000, true, 5))
@@ -58,21 +71,23 @@ class StreamPolicyTest {
         assertEquals(MediaDecision.SEND, policy.videoDecision(0, 500, true, 2))
     }
 
-    @Test fun oneLargeIdrCanBurstOnlyAfterDrainAndAlwaysFitsHardLimit() {
+    @Test fun admittedBurstAndItsDeltasShareTheHardBudgetWithoutUnnecessaryRecovery() {
         val policy = ClientBackpressure(preset)
         val largeIdr = preset.videoQueueBytes.toInt() * 2
         assertEquals(MediaDecision.SEND, policy.videoDecision(preset.resumeQueueBytes, largeIdr, true, 0))
-        assertEquals(MediaDecision.DROP, policy.videoDecision(largeIdr.toLong(), largeIdr, true, 1))
+        assertEquals(MediaDecision.SEND, policy.videoDecision(largeIdr.toLong(), largeIdr, true, 1))
+        assertEquals(MediaDecision.SEND, policy.videoDecision(largeIdr * 2L, 16 * 1024, false, 1))
         assertEquals(MediaDecision.SEND, policy.videoDecision(0, preset.maxMediaPacketBytes, true, 2))
         assertEquals(MediaDecision.DROP, policy.videoDecision(1, preset.maxMediaPacketBytes, true, 3))
         assertEquals(MediaDecision.CLOSE, policy.videoDecision(0, preset.maxMediaPacketBytes + 1, true, 4))
         assertEquals(MediaDecision.CLOSE, policy.videoDecision(preset.maxQueuedBytes + 1, 100, true, 5))
     }
 
-    @Test fun audioCanUseItsReserveBehindVideoWithoutChangingVideoRecoveryState() {
+    @Test fun audioSharesTheHardBudgetBehindAnIdrWithoutChangingVideoRecoveryState() {
         val policy = ClientBackpressure(preset)
         assertEquals(MediaDecision.SEND, policy.videoDecision(0, 1000, true, 0))
         assertEquals(MediaDecision.SEND, policy.audioDecision(preset.videoQueueBytes, 4097, 1))
+        assertEquals(MediaDecision.SEND, policy.audioDecision(1024L * 1024, 4097, 1))
         assertEquals(MediaDecision.DROP, policy.audioDecision(preset.audioQueueBytes - 4097, 4097, 2))
         assertEquals(1L, policy.droppedAudioPackets)
         assertFalse(policy.waitingForKeyframe)
@@ -85,30 +100,50 @@ class StreamPolicyTest {
         assertTrue(policy.canSendControl(0, 4096))
         assertFalse(policy.canSendControl(0, 4097))
         assertFalse(policy.canSendControl(0, 0))
-        assertTrue(policy.canSendControl(64L * 1024 - 4096 - 10, 4096))
-        assertFalse(policy.canSendControl(64L * 1024 - 4096 - 9, 4096))
-        assertFalse(policy.canSendControl(preset.videoQueueBytes, 100))
+        assertTrue(policy.canSendControl(preset.maxQueuedBytes - 4096 - 10, 4096))
+        assertFalse(policy.canSendControl(preset.maxQueuedBytes - 4096 - 9, 4096))
+        assertTrue(policy.canSendControl(preset.videoQueueBytes, 100))
         assertFalse(policy.canSendControl(Long.MAX_VALUE, 100))
     }
 
-    @Test fun sustainedCongestionClosesAfterFiveSecondsAndOnlyARealDrainResetsDeadline() {
+    @Test fun continuousPressureAdaptsAfterOneSecondClosesAfterFiveAndResetsBelowSoftThreshold() {
         val policy = ClientBackpressure(preset)
         assertFalse(policy.observeQueue(preset.videoQueueBytes, 0))
+        assertFalse(policy.hasSustainedPressure(0))
+        assertFalse(policy.hasSustainedPressure(999))
+        assertTrue(policy.hasSustainedPressure(1000))
         assertFalse(policy.observeQueue(preset.videoQueueBytes, 4999))
         assertTrue(policy.observeQueue(preset.videoQueueBytes, 5000))
         assertFalse(policy.observeQueue(preset.resumeQueueBytes, 5001))
+        assertFalse(policy.hasSustainedPressure(5001))
         assertFalse(policy.observeQueue(preset.videoQueueBytes, 6000))
         assertFalse(policy.observeQueue(preset.resumeQueueBytes + 1, 10999))
-        assertTrue(policy.observeQueue(preset.resumeQueueBytes + 1, 11000))
-        assertEquals(MediaDecision.CLOSE, policy.audioDecision(preset.videoQueueBytes, 100, 11001))
+        assertFalse(policy.observeQueue(preset.resumeQueueBytes + 1, 11000))
+        assertFalse(policy.hasSustainedPressure(11000))
+        assertFalse(policy.observeQueue(preset.videoQueueBytes, 12000))
+        assertEquals(MediaDecision.CLOSE, policy.audioDecision(preset.videoQueueBytes, 100, 17000))
     }
 
-    @Test fun rejectedRecoveryFrameStartsDeadlineEvenBelowSoftLimit() {
+    @Test fun waitingForAnIdrAloneIsNotSustainedNetworkCongestion() {
         val policy = ClientBackpressure(preset)
         val stuckQueue = preset.resumeQueueBytes + 1
         assertEquals(MediaDecision.DROP, policy.videoDecision(stuckQueue, 100, true, 0))
         assertFalse(policy.observeQueue(stuckQueue, 4999))
-        assertTrue(policy.observeQueue(stuckQueue, 5000))
+        assertFalse(policy.observeQueue(stuckQueue, 5000))
+        assertFalse(policy.hasSustainedPressure(5000))
+    }
+
+    @Test fun repeatedBriefIdrBurstsDoNotReduceBitrateAtTheNextHeartbeat() {
+        val policy = ClientBackpressure(preset)
+        val bitrate = AdaptiveBitrateController(preset)
+        for (second in 0L..10L) {
+            val now = second * 1000
+            assertFalse(policy.observeQueue(512L * 1024, now))
+            assertFalse(policy.hasSustainedPressure(now))
+            assertNull(bitrate.update(now, policy.hasSustainedPressure(now), true))
+            assertFalse(policy.observeQueue(0, now + 60))
+        }
+        assertEquals(preset.initialBitrateBps, bitrate.currentBitrateBps)
     }
 
     @Test fun keyframeRequestsAreRateLimitedStartingAtTimeZero() {

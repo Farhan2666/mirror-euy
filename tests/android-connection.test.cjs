@@ -87,7 +87,26 @@ test('a socket and streaming heartbeat do not satisfy the first decoded picture 
   assert.match(h.state.message, /gambar belum diterima/);
   assert.equal(h.clock.tasks.size, 0);
   assert.equal(h.connection.pictureReceived(), false);
-  assert.equal(h.sockets[0].sent.filter(value => value.type === 'resync').length, 4);
+  assert.equal(h.sockets[0].sent.filter(value => value.type === 'resync').length, 3);
+});
+
+test('healthy v2 startup does not reset the IDR already requested by the sender', () => {
+  const h = harness(); h.sockets[0].open(); h.sockets[0].receive(info);
+  h.clock.advance(2999);
+  assert.equal(h.sockets[0].sent.length, 0);
+  h.connection.pictureReceived();
+  for (let i = 0; i < 10; i++) { h.sockets[0].receive(status()); h.clock.advance(1000); }
+  assert.equal(h.sockets[0].sent.length, 0);
+  h.connection.stop();
+});
+
+test('missing first picture requests recovery after three seconds, not during metadata handshake', () => {
+  const h = harness(); h.sockets[0].open(); h.sockets[0].receive(info);
+  h.clock.advance(2999); assert.equal(h.sockets[0].sent.length, 0);
+  h.clock.advance(1); assert.deepEqual(h.sockets[0].sent, [{ type: 'resync' }]);
+  h.connection.pictureReceived(); h.sockets[0].receive(status()); h.clock.advance(5000);
+  assert.equal(h.sockets[0].sent.length, 1);
+  h.connection.stop();
 });
 
 test('first real picture clears its deadline and legacy static screens stay connected', () => {

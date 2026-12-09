@@ -9,6 +9,7 @@ import { NativeH264Decoder } from '../utils/nativeH264Decoder';
 import { YuvWebGLRenderer } from '../utils/yuvRenderer';
 import { useCanvasRecording } from '../hooks/useCanvasRecording';
 import { AndroidConnection, type AndroidSenderStatus } from '../utils/androidConnection';
+import { SourceFrameCache } from '../utils/sourceFrameCache';
 
 export interface MirrorPageHandle { finalizeRecording(): Promise<boolean>; }
 interface MirrorPageProps {
@@ -46,7 +47,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
   const [tapRipple, setTapRipple] = useState<Point | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const lastSourceFrameRef = useRef<HTMLCanvasElement | null>(null);
+  const sourceFrameCacheRef = useRef<SourceFrameCache | null>(null);
   const androidPictureRef = useRef<(() => boolean) | null>(null);
   const dimensionsRef = useRef({ width: 540, height: 1170 });
   const sourceDimensionsRef = useRef({ width: 540, height: 1170 });
@@ -132,18 +133,14 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
     nextAudioTimeRef.current = audioCtxRef.current?.currentTime ?? 0;
   }, []);
 
-  const drawFrame = useCallback((source: CanvasImageSource, sourceWidth: number, sourceHeight: number, receivedFrame = true) => {
+  const drawFrame = useCallback((source: CanvasImageSource, sourceWidth: number, sourceHeight: number, receivedFrame = true, persistentCanvas?: HTMLCanvasElement) => {
     const canvas = canvasRef.current;
     if (!canvas || sourceWidth <= 0 || sourceHeight <= 0 || sourceWidth > 8192 || sourceHeight > 8192) return;
     if (receivedFrame && androidPictureRef.current && !androidPictureRef.current()) return;
     if (receivedFrame) {
-      if (!lastSourceFrameRef.current) lastSourceFrameRef.current = document.createElement('canvas');
-      const lastFrame = lastSourceFrameRef.current;
-      if (lastFrame.width !== sourceWidth || lastFrame.height !== sourceHeight) {
-        lastFrame.width = sourceWidth;
-        lastFrame.height = sourceHeight;
-      }
-      lastFrame.getContext('2d', { alpha: false })?.drawImage(source, 0, 0, sourceWidth, sourceHeight);
+      const cache = sourceFrameCacheRef.current ??= new SourceFrameCache();
+      if (persistentCanvas) cache.retain(persistentCanvas);
+      else cache.copy(source, sourceWidth, sourceHeight);
     }
     sourceDimensionsRef.current = { width: sourceWidth, height: sourceHeight };
     const turn = rotationRef.current;
@@ -191,7 +188,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
   }, []);
 
   const redrawLastFrame = useCallback(() => {
-    const frame = lastSourceFrameRef.current;
+    const frame = sourceFrameCacheRef.current?.current;
     if (frame) drawFrame(frame, frame.width, frame.height, false);
   }, [drawFrame]);
 
@@ -203,6 +200,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
     let worker: Worker | null = null;
     let workerReady = false;
     let queuedNals: Uint8Array[] = [];
+    let startupOverflow = false;
     let jpegBusy = false;
     let pendingJpeg: Uint8Array | null = null;
     let mediaGeneration = 0;
@@ -244,6 +242,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
       if (worker) { worker.onmessage = worker.onerror = null; worker.terminate(); worker = null; }
       workerReady = false;
       queuedNals = [];
+      startupOverflow = false;
     };
     const startAndroidWorker = () => {
       stopAndroidWorker();
@@ -257,13 +256,15 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
             workerReady = true;
             for (const nal of queuedNals) sendToWorker(nal);
             queuedNals = [];
-            androidConnection?.requestResync();
+            if (startupOverflow) androidConnection?.requestResync();
+            startupOverflow = false;
           } else if (message.type === 'pictureReady') {
             try {
               if (!androidCanvas) androidCanvas = document.createElement('canvas');
               if (!androidRenderer) androidRenderer = new YuvWebGLRenderer(androidCanvas);
               androidRenderer.render(new Uint8Array(message.data), message.width, message.height);
-              drawFrame(androidCanvas, message.width, message.height);
+              // The WebGL canvas preserves its last pixels and outlives this callback.
+              drawFrame(androidCanvas, message.width, message.height, true, androidCanvas);
             } catch (error) { fail(error instanceof Error ? error.message : 'Gagal menampilkan video Android.'); }
           }
         };
@@ -297,7 +298,7 @@ export const MirrorPage = forwardRef<MirrorPageHandle, MirrorPageProps>(function
         else if (workerReady) sendToWorker(packet.subarray(1));
         else if (queuedNals.length < 30) queuedNals.push(new Uint8Array(packet.subarray(1)));
         // Retain the bootstrap SPS/PPS and IDR for older senders without resync.
-        else androidConnection?.requestResync();
+        else startupOverflow = true;
       } else if (packet[0] === 0x01) {
         if (jpegBusy) pendingJpeg = packet.subarray(1);
         else void decodeJpeg(packet.subarray(1));

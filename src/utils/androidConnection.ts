@@ -180,7 +180,7 @@ export class AndroidConnection {
       }
       // Old senders have no heartbeat; a static screen is not evidence of a lost connection.
       if (this.opened && this.version2 && now - this.lastActivityAt >= HEARTBEAT_TIMEOUT) { this.lost('Pengirim Android tidak merespons.'); return; }
-      if (this.opened && !this.firstPicture && now - this.lastResyncAt >= 3000) this.requestResync();
+      if (this.opened && !this.firstPicture && now - this.openedAt >= 3000 && now - this.lastResyncAt >= 3000) this.requestResync();
       if (!current()) return;
       // Opening a socket alone must never reset the retry budget during a flap.
       if (this.firstPicture && now - this.firstPictureAt >= 10_000 && (!this.version2 || now - this.lastActivityAt <= 2000)) this.attempts = 0;
@@ -207,7 +207,10 @@ export class AndroidConnection {
           try {
             const data = JSON.parse(event.data);
             if (data && typeof data === 'object' && isV2(data) && (data.type === 'info' || data.type === 'status')) {
-              if (!this.version2) { this.version2 = true; this.requestResync(); }
+              // The sender already requests an IDR when this viewer opens.
+              // Resetting it here can discard its following deltas while the
+              // sender's keyframe limiter prevents another immediate IDR.
+              this.version2 = true;
               const status = parseAndroidStatus(data);
               if (status) {
                 this.options.onSenderStatus(status);

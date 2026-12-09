@@ -15,7 +15,6 @@ class WebSocketMediaClient(private val socket: WebSocket, private val preset: St
     private val lock = Any()
     private val pressure = ClientBackpressure(preset)
     private var deliveredVideo = false
-    private var congested = false
     private var lastCommandAtMs: Long? = null
 
     // Java-WebSocket 1.5.7 has no bufferedAmount API. outQueue is public; inspect
@@ -40,7 +39,6 @@ class WebSocketMediaClient(private val socket: WebSocket, private val preset: St
         val queued = queuedBytesLocked()
         val decision = pressure.videoDecision(queued, packet.size, keyframe, nowMs)
         if (decision != MediaDecision.SEND) {
-            if (queued > preset.resumeQueueBytes || packet.size > preset.maxMediaPacketBytes) congested = true
             if (decision == MediaDecision.CLOSE) closeLocked("Antrean video penuh; hubungkan kembali dengan kualitas lebih rendah")
             return@synchronized decision
         }
@@ -58,7 +56,6 @@ class WebSocketMediaClient(private val socket: WebSocket, private val preset: St
         if (!socket.isOpen) return@synchronized MediaDecision.CLOSE
         val decision = pressure.audioDecision(queuedBytesLocked(), packet.size, nowMs)
         if (decision != MediaDecision.SEND) {
-            congested = true
             if (decision == MediaDecision.CLOSE) closeLocked("Antrean audio penuh; hubungkan kembali")
             return@synchronized decision
         }
@@ -81,11 +78,8 @@ class WebSocketMediaClient(private val socket: WebSocket, private val preset: St
     fun checkCongestion(nowMs: Long): Boolean = synchronized(lock) {
         if (!socket.isOpen) return@synchronized false
         val queued = queuedBytesLocked()
-        if (queued >= preset.videoQueueBytes) congested = true
         if (pressure.observeQueue(queued, nowMs)) closeLocked("Koneksi terlalu lambat; hubungkan kembali")
-        val observed = congested
-        congested = false
-        observed
+        pressure.hasSustainedPressure(nowMs)
     }
 
     fun markNeedsKeyframe() = synchronized(lock) { pressure.markNeedsKeyframe(); deliveredVideo = false }

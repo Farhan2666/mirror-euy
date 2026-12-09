@@ -1,6 +1,6 @@
 package com.mirroreuy.app
 
-/** Encoder targets and per-viewer limits. Queue limits include WebSocket framing. */
+/** Encoder targets, sustained-pressure thresholds and hard per-viewer queue limits. */
 data class StreamPreset(
     val name: String,
     val initialBitrateBps: Int,
@@ -35,7 +35,7 @@ data class StreamPreset(
                 iFrameIntervalSeconds = if (game) 1 else 2,
                 videoQueueBytes = softLimit,
                 resumeQueueBytes = (if (game) 16L else 32L) * 1024,
-                audioQueueBytes = softLimit + 64L * 1024,
+                audioQueueBytes = hardLimit,
                 maxQueuedBytes = hardLimit,
                 maxMediaPacketBytes = (hardLimit - WEBSOCKET_HEADER_BYTES).toInt(),
             )
@@ -47,7 +47,7 @@ enum class MediaDecision { SEND, DROP, CLOSE }
 
 private const val WEBSOCKET_HEADER_BYTES = 10L
 private const val MAX_CONTROL_PACKET_BYTES = 4096
-private const val CONTROL_QUEUE_BYTES = 64L * 1024
+private const val ADAPTATION_PRESSURE_MS = 1000L
 private const val CONGESTION_TIMEOUT_MS = 5000L
 
 /**
@@ -84,13 +84,12 @@ class ClientBackpressure(private val preset: StreamPreset) {
         }
         val total = queued + packetBytes + WEBSOCKET_HEADER_BYTES
         val recovering = waitingForKeyframe && queued > preset.resumeQueueBytes
-        val exceedsSoftLimit = total > preset.videoQueueBytes && queued > preset.resumeQueueBytes
-        if (recovering || exceedsSoftLimit || total > preset.maxQueuedBytes) {
-            noteCongestion(nowMs)
+        if (recovering || total > preset.maxQueuedBytes) {
             return dropVideo(MediaDecision.DROP)
         }
-        // A single larger frame may burst above the soft limit only after the
-        // queue has drained; even that frame must fit the absolute byte limit.
+        // An admitted IDR can briefly retain a large buffer while TCP writes it.
+        // Its following deltas must fit the hard budget, but crossing the soft
+        // pressure threshold alone must not destroy this healthy reference chain.
         if (keyframe) waitingForKeyframe = false
         return MediaDecision.SEND
     }
@@ -105,7 +104,6 @@ class ClientBackpressure(private val preset: StreamPreset) {
         if (packetBytes <= 0 || queued + packetBytes + WEBSOCKET_HEADER_BYTES > preset.audioQueueBytes
             || queued + packetBytes + WEBSOCKET_HEADER_BYTES > preset.maxQueuedBytes) {
             droppedAudioPackets++
-            if (queued > preset.resumeQueueBytes) noteCongestion(nowMs)
             return MediaDecision.DROP
         }
         return MediaDecision.SEND
@@ -114,19 +112,25 @@ class ClientBackpressure(private val preset: StreamPreset) {
     fun canSendControl(queuedBytes: Long, packetBytes: Int): Boolean {
         if (packetBytes !in 1..MAX_CONTROL_PACKET_BYTES || queuedBytes > preset.maxQueuedBytes) return false
         val total = queuedBytes.coerceAtLeast(0) + packetBytes + WEBSOCKET_HEADER_BYTES
-        return total <= CONTROL_QUEUE_BYTES && total <= preset.maxQueuedBytes
+        return total <= preset.maxQueuedBytes
     }
 
-    /** Hysteresis preserves a congestion deadline until the queue really drains. */
+    /** Only continuously high backlog counts as congestion; brief IDR bursts reset. */
     fun observeQueue(queuedBytes: Long, nowMs: Long): Boolean {
         if (queuedBytes > preset.maxQueuedBytes) return true
-        if (queuedBytes <= preset.resumeQueueBytes) {
+        if (queuedBytes < preset.videoQueueBytes) {
             congestedSinceMs = null
             return false
         }
         if (queuedBytes >= preset.videoQueueBytes) noteCongestion(nowMs)
         val since = congestedSinceMs ?: return false
         return nowMs >= since && nowMs - since >= CONGESTION_TIMEOUT_MS
+    }
+
+    /** Call after observeQueue so adaptation uses the current pressure interval. */
+    fun hasSustainedPressure(nowMs: Long): Boolean {
+        val since = congestedSinceMs ?: return false
+        return nowMs >= since && nowMs - since >= ADAPTATION_PRESSURE_MS
     }
 
     private fun noteCongestion(nowMs: Long) {

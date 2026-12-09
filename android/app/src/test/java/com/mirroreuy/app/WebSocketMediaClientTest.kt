@@ -119,6 +119,47 @@ class WebSocketMediaClientTest {
         }
     }
 
+    @Test fun briefLargeKeyframeBurstPreservesDeltaChainWithoutRequestingAnotherIdr() {
+        for ((keyBytes, pauseMs) in listOf(384 * 1024 to 16L, 512 * 1024 to 33L)) {
+            Loopback(preset).use { connection ->
+                val media = connection.media
+                val key = largeKeyframe().copyOf(keyBytes)
+                val delta = ByteArray(16 * 1024) { 0x22 }.apply {
+                    this[0] = 3
+                    this[1] = 0
+                    this[2] = 0
+                    this[3] = 0
+                    this[4] = 1
+                    this[5] = 0x41
+                }
+                assertEquals(MediaDecision.SEND, media.sendVideo(key, true, 0))
+                // A normal one-frame read delay leaves a partly transmitted
+                // IDR above the soft limit, but comfortably below the hard cap.
+                Thread.sleep(pauseMs)
+                connection.awaitPartiallyWrittenFrame()
+                assertTrue(media.queuedBytes() > preset.videoQueueBytes)
+                assertTrue(media.queuedBytes() + delta.size + 10 <= preset.maxQueuedBytes)
+                assertEquals(MediaDecision.SEND, media.sendVideo(delta, false, pauseMs))
+                assertFalse("a brief keyframe burst is not sustained congestion", media.checkCongestion(pauseMs))
+                connection.peer.assertFrame(2, key)
+                connection.peer.assertFrame(2, delta)
+                awaitCondition { media.queuedBytes() == 0L }
+                assertFalse(media.checkCongestion(pauseMs + 100))
+
+                // No replacement keyframe is supplied: the original reference
+                // chain remains usable after the transient queue has drained.
+                repeat(10) { index ->
+                    Thread.sleep(16)
+                    assertEquals(MediaDecision.SEND, media.sendVideo(delta, false, pauseMs + 116 + index * 16))
+                    connection.peer.assertFrame(2, delta)
+                }
+                assertFalse(media.metrics().waitingForKeyframe)
+                assertEquals(0L, media.metrics().droppedVideoFrames)
+                assertTrue(connection.server.errors.toString(), connection.server.errors.isEmpty())
+            }
+        }
+    }
+
     @Test fun sustainedRealCongestionClosesImmediatelyAtDeadlineAndCommandsHaveACooldown() {
         Loopback(preset).use { connection ->
             val media = connection.media
@@ -128,7 +169,9 @@ class WebSocketMediaClientTest {
             assertTrue(media.acceptCommand(250))
             assertEquals(MediaDecision.SEND, media.sendVideo(largeKeyframe(), true, 0))
             connection.awaitPartiallyWrittenFrame()
-            assertTrue(media.checkCongestion(0))
+            assertFalse(media.checkCongestion(0))
+            assertFalse(media.checkCongestion(999))
+            assertTrue(media.checkCongestion(1000))
             assertTrue(media.checkCongestion(4999))
             assertTrue(connection.server.connection.isOpen)
             assertTrue(media.checkCongestion(5000))
